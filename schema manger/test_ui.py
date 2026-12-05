@@ -7,7 +7,8 @@ from unittest.mock import patch
 os.environ["AGENT_STORE_PATH"] = ":memory:"
 
 from textual.containers import VerticalScroll
-from textual.widgets import Button, Input, OptionList, Select
+from textual.widgets import Button, Input, OptionList, Select, Static, TextArea
+from mcp import types as mcp_types
 
 import ui
 from main import _persist_query_messages
@@ -16,9 +17,10 @@ from permission_types import OtherReason
 from registry import find
 from query_transitions import Terminal
 from ui import (
-    AgentApp, AssistantBlock, Composer, McpActionButton, PermissionScreen,
+    AgentApp, AssistantBlock, Composer, McpActionButton, McpElicitationScreen, PermissionScreen,
     PlanPanel, StatusBar, StreamingMarkdown, SystemNotice, ToolCard, UserMessage,
     build_server_config, convert_server_spec, parse_mcp_json, validate_env_name,
+    validate_mcp_elicitation_content, validate_mcp_elicitation_url,
     validate_remote_url, validate_server_name,
 )
 
@@ -101,6 +103,32 @@ async def main():
     assert convert_server_spec("local", {
         "type": "stdio", "command": ["uvx", "trusted-mcp"], "env": {"TOKEN": "${TOKEN}"},
     })["args"] == ["trusted-mcp"]
+    assert validate_mcp_elicitation_url("https://mcp.example.test/authorize?state=opaque")
+    for invalid_url in (
+        "http://mcp.example.test/authorize",
+        "https://user:pass@mcp.example.test/authorize",
+        "https://mcp.example.test/authorize#fragment",
+    ):
+        try:
+            validate_mcp_elicitation_url(invalid_url)
+            raise AssertionError("unsafe MCP elicitation URL was accepted")
+        except ValueError:
+            pass
+    form_schema = {
+        "type": "object",
+        "properties": {"confirmed": {"type": "boolean"}},
+        "required": ["confirmed"],
+    }
+    assert validate_mcp_elicitation_content({"confirmed": True}, form_schema)
+    for invalid_schema in (
+        {"type": "object", "$ref": "https://example.test/schema.json"},
+        {"type": "array"},
+    ):
+        try:
+            validate_mcp_elicitation_content({}, invalid_schema)
+            raise AssertionError("unsafe MCP elicitation schema was accepted")
+        except ValueError:
+            pass
 
     previous_monitor_auto_wake = os.environ.get("AGENT_MONITOR_AUTO_WAKE")
     os.environ["AGENT_MONITOR_AUTO_WAKE"] = "0"
@@ -146,6 +174,51 @@ async def main():
         assert app.query_one("#activity-view")
         assert app.query_one("#runtime-view")
         assert app.query_one("#session-list", OptionList)
+        form_request = mcp_types.ElicitRequestFormParams(
+            message="Confirm the requested operation?",
+            requested_schema=form_schema,
+        )
+        form_task = app.run_worker(
+            app._handle_mcp_elicitation(
+                form_request,
+                {"server_name": "trusted-fixture", "tool_name": "mcp__trusted__confirm"},
+            ),
+            group="elicitation-test",
+            exclusive=False,
+        )
+        await pilot.pause()
+        assert isinstance(app.screen, McpElicitationScreen)
+        app.screen.query_one("#elicitation-response", TextArea).text = '{"confirmed": true}'
+        app.screen.query_one("#elicitation-accept", Button)
+        assert await pilot.click("#elicitation-accept")
+        form_result = await asyncio.wait_for(form_task.wait(), timeout=3)
+        assert form_result.action == "accept"
+        assert form_result.content == {"confirmed": True}
+
+        url_request = mcp_types.ElicitRequestURLParams(
+            message="Complete third-party authorization in the browser.",
+            url="https://mcp.example.test/authorize?state=opaque",
+            elicitation_id="elicit-1",
+        )
+        with patch("ui.webbrowser.open", return_value=True) as open_browser:
+            url_task = app.run_worker(
+                app._handle_mcp_elicitation(
+                    url_request,
+                    {"server_name": "trusted-fixture", "tool_name": "mcp__trusted__authorize"},
+                ),
+                group="elicitation-test",
+                exclusive=False,
+            )
+            await pilot.pause()
+            assert isinstance(app.screen, McpElicitationScreen)
+            app.screen.query_one("#elicitation-open", Button)
+            assert await pilot.click("#elicitation-open")
+            open_browser.assert_called_once_with(url_request.url, new=2)
+            assert await pilot.click("#elicitation-accept")
+            url_result = await asyncio.wait_for(url_task.wait(), timeout=3)
+        assert url_result.action == "accept"
+        assert url_result.content is None
+        print("✅ MCP form and URL elicitation require explicit host interaction")
         background_event = asyncio.Event()
         app.ctx._foreground_background_event = background_event
         app.ctx._foreground_background_task_id = "b12345678"

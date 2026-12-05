@@ -76,6 +76,48 @@ class ExecutionResult:
     context_modifier: Any = None
 
 
+def _mcp_call_fingerprint(tool_name: str, raw_input: Any) -> str:
+    payload = json.dumps(
+        [tool_name, raw_input],
+        ensure_ascii=False,
+        sort_keys=True,
+        separators=(",", ":"),
+        default=str,
+    )
+    return hashlib.sha256(payload.encode("utf-8")).hexdigest()
+
+
+def _parent_has_tool_search(parent_message: Any) -> bool:
+    for call in getattr(parent_message, "tool_calls", None) or []:
+        name = call.get("name") if isinstance(call, dict) else getattr(call, "name", None)
+        if name == "ToolSearch":
+            return True
+    return False
+
+
+def _mcp_server_disconnected(context: ToolUseContext, tool: Tool) -> bool:
+    manager = getattr(context, "mcp_manager", None)
+    server_name = (getattr(tool, "mcp_info", None) or {}).get("serverName")
+    connections = getattr(manager, "_connections", None)
+    if not isinstance(connections, dict) or not isinstance(server_name, str):
+        return False
+    connection = connections.get(server_name)
+    if connection is None:
+        return True
+    worker = getattr(connection, "worker_task", None)
+    return worker is None or worker.done()
+
+
+def _mcp_round_token(context: ToolUseContext, tool_use_id: str) -> Any:
+    token = getattr(context, "_mcp_activation_step_id", None)
+    if token is not None:
+        return token
+    tracking = getattr(context, "query_tracking", None)
+    if isinstance(tracking, dict):
+        return (tracking.get("chainId"), tracking.get("depth"))
+    return tool_use_id
+
+
 # ── The pipeline ─────────────────────────────────────────────────────────
 
 async def execute_tool(
@@ -116,27 +158,136 @@ async def execute_tool(
         )
     active_mcp_hashes = getattr(context, "active_mcp_descriptor_hashes", None)
     descriptor_hash = (getattr(tool, "mcp_info", None) or {}).get("descriptorHash")
+    active_mcp_names = getattr(context, "active_mcp_tool_names", set())
+    is_active = tool_name in active_mcp_names
+    hash_matches = (
+        not isinstance(active_mcp_hashes, dict)
+        or active_mcp_hashes.get(tool_name) == descriptor_hash
+    )
+    step_start_names = getattr(
+        context, "_mcp_active_at_step_start", active_mcp_names,
+    )
+    activated_this_step = (
+        getattr(tool, "is_mcp", False)
+        and is_active
+        and hash_matches
+        and tool_name not in step_start_names
+        and _parent_has_tool_search(parent_message)
+    )
+    if activated_this_step:
+        recovery = {
+            "status": "activated_this_step",
+            "reason_code": "activated_this_step",
+            "tool": tool_name,
+            "instruction": (
+                "ToolSearch activated this schema during the current model response. "
+                "The schema was not available when that response was generated; "
+                "call the tool in the next model step. This attempt did not contact the server."
+            ),
+        }
+        return _error_result(
+            tool_use_id, tool_name,
+            json.dumps(recovery, ensure_ascii=True, separators=(",", ":")),
+        )
+
     needs_mcp_activation = (
         getattr(tool, "is_mcp", False)
         and (
-            tool_name not in getattr(context, "active_mcp_tool_names", set())
-            or (
-                isinstance(active_mcp_hashes, dict)
-                and active_mcp_hashes.get(tool_name) != descriptor_hash
-            )
+            not is_active or not hash_matches
         )
     )
+    if (
+        needs_mcp_activation
+        and _parent_has_tool_search(parent_message)
+    ):
+        pending = {
+            "status": "activation_pending_same_response",
+            "reason_code": "same_response_tool_search",
+            "tool": tool_name,
+            "instruction": (
+                "ToolSearch is part of this model response, but this call cannot use "
+                "schemas activated within the same response. Check the ToolSearch "
+                "result and call this tool in the next model step if activated. "
+                "This attempt did not contact the MCP server and does not count toward "
+                "the activation retry limit."
+            ),
+        }
+        return _error_result(
+            tool_use_id, tool_name,
+            json.dumps(pending, ensure_ascii=True, separators=(",", ":")),
+        )
+
     if needs_mcp_activation:
+        if is_active and not hash_matches:
+            reason_code = "hash_changed"
+        else:
+            inactive_reasons = getattr(context, "mcp_activation_reasons", {})
+            reason_code = (
+                inactive_reasons.get(tool_name)
+                if isinstance(inactive_reasons, dict)
+                else None
+            ) or ("server_disconnected" if _mcp_server_disconnected(context, tool) else "not_activated")
+
         schema = getattr(tool, "input_json_schema", None)
         schema_json = json.dumps(schema, ensure_ascii=True) if isinstance(schema, dict) else "{}"
+        failures = getattr(context, "mcp_activation_failures", None)
+        if not isinstance(failures, dict):
+            failures = {}
+            context.mcp_activation_failures = failures
+        fingerprint = _mcp_call_fingerprint(tool_name, raw_input)
+        round_token = _mcp_round_token(context, tool_use_id)
+        previous = failures.get(fingerprint, {})
+        count = int(previous.get("count", 0))
+        if previous.get("round") != round_token:
+            count += 1
+        failures[fingerprint] = {"count": count, "round": round_token}
+        if len(failures) > 256:
+            oldest = next(iter(failures))
+            if oldest != fingerprint:
+                failures.pop(oldest, None)
+
+        if count >= 4:
+            blocked = {
+                "status": "activation_loop_blocked",
+                "reason_code": reason_code,
+                "tool": tool_name,
+                "attempts": count,
+                "instruction": (
+                    "This identical MCP call has repeatedly failed activation. "
+                    "Do not retry it. Stop and report the activation problem to the user."
+                ),
+            }
+
+            def stop_query(target: ToolUseContext) -> ToolUseContext:
+                target.mcp_activation_stop.update({
+                    "tool": tool_name,
+                    "reason_code": reason_code,
+                    "attempts": count,
+                })
+                return target
+
+            return _error_result(
+                tool_use_id, tool_name,
+                json.dumps(blocked, ensure_ascii=True, separators=(",", ":")),
+                context_modifier=stop_query,
+            )
+
+        instruction = (
+            f"Call ToolSearch with 'select:{tool_name}' to activate this exact schema, "
+            "then retry in a later model step. This attempt did not contact the MCP server."
+        )
+        if count >= 2:
+            instruction = (
+                f"Repeated activation failure {count}/4 (reason: {reason_code}). "
+                + instruction
+            )
         recovery = {
             "status": "needs_activation",
+            "reason_code": reason_code,
+            "attempts": count,
             "tool": tool_name,
             "input_schema": schema if len(schema_json) <= 8_000 else None,
-            "instruction": (
-                f"Call ToolSearch with 'select:{tool_name}' to activate this exact schema, "
-                "then retry the tool call. This attempt did not contact the MCP server."
-            ),
+            "instruction": instruction,
         }
         return _error_result(
             tool_use_id, tool_name,
@@ -347,6 +498,14 @@ async def execute_tool(
         execution_store.finish_tool_execution(
             execution_session, execution_root, tool_use_id, "completed",
         )
+    if (
+        getattr(tool, "is_mcp", False)
+        and isinstance(tool_result.data, dict)
+        and not tool_result.data.get("is_error", False)
+    ):
+        failures = getattr(context, "mcp_activation_failures", None)
+        if isinstance(failures, dict):
+            failures.pop(_mcp_call_fingerprint(tool_name, raw_input), None)
 
     if staged_path_alias is not None:
         original_path, staged_path = staged_path_alias
@@ -409,7 +568,11 @@ async def execute_tool(
 # ── Helpers ─────────────────────────────────────────────────────────────
 
 def _error_result(
-    tool_use_id: str, tool_name: str, message: str, error_code: int = 0,
+    tool_use_id: str,
+    tool_name: str,
+    message: str,
+    error_code: int = 0,
+    context_modifier: Any = None,
 ) -> ExecutionResult:
     content = message
     if error_code:
@@ -426,6 +589,7 @@ def _error_result(
             "content": content,
             "is_error": True,
         },
+        context_modifier=context_modifier,
         is_error=True,
     )
 

@@ -281,6 +281,61 @@ async def main():
     assert term is not None and term.reason == "completed"
     print("✅ Rejected tool → completed OK")
 
+    async def stop_after_tool(_args, _ctx, _can=None, _parent=None, _progress=None):
+        def stop_context(context):
+            context.mcp_activation_stop.update({
+                "tool": "mcp__fixture__lookup",
+                "reason_code": "not_activated",
+                "attempts": 4,
+            })
+            return context
+
+        return ToolResult(
+            data={"content": "activation blocked", "is_error": True},
+            context_modifier=stop_context,
+        )
+
+    stopper = build_tool(
+        name="StopAfterTool", description="x", prompt="x", input_schema=In,
+        call=stop_after_tool, max_result_size_chars=1000,
+        map_tool_result_to_tool_result_block_param=lambda output, tool_use_id: {
+            "type": "tool_result", "tool_use_id": tool_use_id,
+            "content": output["content"], "is_error": output["is_error"],
+        },
+        render_tool_use_message=lambda _input, _options: "",
+        check_permissions=_passthrough,
+        is_read_only=lambda _input: False,
+        is_concurrency_safe=lambda _input: False,
+    )
+    register(stopper)
+    stop_context = make_ctx()
+    stop_deps = NoopDeps(responses=[
+        create_assistant_message(
+            tool_calls=[ToolUseBlock(id="stop-1", name="StopAfterTool", input={})],
+            stop_reason="tool_use",
+        ),
+        create_assistant_message(content="must not be requested", stop_reason="end_turn"),
+    ])
+    stop_params = QueryParams(
+        messages=[create_user_message("trigger stop")],
+        system_prompt="",
+        tool_use_context=stop_context,
+        deps=stop_deps.as_deps(),
+    )
+    stop_events = await _collect(query(stop_params))
+    assert _terminal(stop_events).reason == "mcp_activation_loop"
+    assert any(
+        getattr(event, "type", None) == "user"
+        and "circuit breaker stopped this turn" in str(event.content)
+        for event in stop_events
+    )
+    assert not any(
+        getattr(event, "content", None) == "must not be requested"
+        for event in stop_events
+    )
+    clear()
+    print("✅ MCP activation breaker surfaces a notice and terminates the turn")
+
     print("\n🎉 All query.py tests passed")
 
 

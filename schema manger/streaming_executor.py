@@ -74,6 +74,10 @@ class StreamingToolExecutor:
         self.tool_definitions = tool_definitions
         self.can_use_tool = can_use_tool
         self.tool_use_context = tool_use_context
+        self._mcp_active_at_step_start = set(
+            getattr(tool_use_context, "active_mcp_tool_names", set())
+        )
+        self._mcp_activation_step_id = object()
 
         self.tools: list[_TrackedTool] = []
         self.has_errored = False
@@ -218,9 +222,18 @@ class StreamingToolExecutor:
             loop.call_soon_threadsafe(self._enqueue_progress, tool, data)
 
         try:
+            execution_context = _override_abort_controller(
+                self.tool_use_context, tool_abort,
+            )
+            execution_context._mcp_active_at_step_start = (
+                self._mcp_active_at_step_start
+            )
+            execution_context._mcp_activation_step_id = (
+                self._mcp_activation_step_id
+            )
             result: ExecutionResult = await execute_tool(
                 tool.block,
-                _override_abort_controller(self.tool_use_context, tool_abort),
+                execution_context,
                 self.can_use_tool,
                 tool.assistant_message,
                 on_progress,

@@ -757,6 +757,7 @@ class BackgroundTaskManager:
         fetch_result: Callable[[str], Any],
         cancel_task: Callable[[str], Any],
         update_task: Callable[[str, dict[str, Any]], Any] | None = None,
+        input_request_handler: Callable[[dict[str, Any]], Any] | None = None,
         result_to_text: Callable[[Any], str],
         wait_status: Callable[[str, float], Any] | None = None,
         release_task: Callable[[str], None] | None = None,
@@ -898,6 +899,7 @@ class BackgroundTaskManager:
             "fetch": fetch_result,
             "cancel": cancel_task,
             "update": update_task,
+            "input_request_handler": input_request_handler,
             "wait_status": wait_status,
             "result_to_text": result_to_text,
             "release": release_task,
@@ -1022,6 +1024,7 @@ class BackgroundTaskManager:
         status = "failed"
         error = None
         terminal_cause = "crash"
+        input_rounds = 0
         try:
             while True:
                 if time.time() >= float(record["deadline"]):
@@ -1052,6 +1055,27 @@ class BackgroundTaskManager:
                 remote_status = str(getattr(remote, "status", "unknown"))
                 record["remote_status"] = remote_status
                 self._save(record)
+                if remote_status == "input_required":
+                    input_rounds += 1
+                    input_handler = callbacks.get("input_request_handler")
+                    update_task = callbacks.get("update")
+                    requests = getattr(remote, "input_requests", None)
+                    if (
+                        input_rounds > 3
+                        or not callable(input_handler)
+                        or not callable(update_task)
+                        or not isinstance(requests, dict)
+                    ):
+                        raise BackgroundTaskError(
+                            "Remote MCP task requires input the host cannot safely resolve",
+                        )
+                    responses = await input_handler(requests)
+                    if not isinstance(responses, dict) or set(responses) != set(requests):
+                        raise BackgroundTaskError(
+                            "Host did not provide a complete response to the MCP task input request",
+                        )
+                    await update_task(record["remote_task_id"], responses)
+                    continue
                 if remote_status in {"completed", "failed", "cancelled"}:
                     if remote_status == "completed":
                         result = getattr(remote, "result", None)
@@ -1176,6 +1200,7 @@ class BackgroundTaskManager:
         result_to_text: Callable[[Any], str],
         wait_status: Callable[[str, float], Any] | None = None,
         release_task: Callable[[str], None] | None = None,
+        input_request_handler: Callable[[dict[str, Any]], Any] | None = None,
     ) -> int:
         recovered = 0
         for task_id, record in self._records.items():
@@ -1206,6 +1231,8 @@ class BackgroundTaskManager:
                 "poll": poll_task,
                 "fetch": fetch_result,
                 "cancel": cancel_task,
+                "update": None,
+                "input_request_handler": input_request_handler,
                 "wait_status": wait_status,
                 "result_to_text": result_to_text,
                 "release": release_task,

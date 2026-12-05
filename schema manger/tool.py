@@ -12,6 +12,7 @@ structure (they're tightly coupled).
 from __future__ import annotations
 
 import inspect
+import secrets
 from contextvars import ContextVar
 from dataclasses import dataclass, field
 from typing import Any, Awaitable, Callable, Literal
@@ -135,6 +136,12 @@ class ToolUseContext:
     # ── Metadata ──
     tool_use_id: str | None = None
     query_tracking: dict | None = None
+    mcp_activation_failures: dict = field(default_factory=dict)
+    mcp_activation_reasons: dict = field(default_factory=dict)
+    mcp_activation_stop: dict = field(default_factory=dict)
+    mcp_instruction_servers: set[str] = field(default_factory=set)
+    mcp_host_note_shown: bool = False
+    mcp_untrusted_marker: str = field(default_factory=lambda: secrets.token_hex(8))
     tool_decisions: dict | None = None
     file_reading_limits: dict | None = None
     glob_limits: dict | None = None

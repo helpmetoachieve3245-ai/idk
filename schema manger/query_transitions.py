@@ -53,6 +53,7 @@ TerminalReason = Literal[
     "max_turns",              # Turn count exceeded maxTurns
     "hook_stopped",           # PostToolUse hook prevented continuation
     "stop_hook_prevented",    # Stop hook prevented continuation
+    "mcp_activation_loop",    # Repeated MCP activation failures stopped the turn
 ]
 
 

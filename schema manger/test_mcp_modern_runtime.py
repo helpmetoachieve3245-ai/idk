@@ -69,6 +69,44 @@ async def _main() -> None:
             assert "2026-07-28" in connection.supported_versions
             assert connection.tasks_extension_supported
             assert connection.subscriptions_active, connection.subscription_error_type
+            valid_header_schema = {
+                "type": "object",
+                "properties": {
+                    "tenant": {"type": "string", "x-mcp-header": "Tenant"},
+                },
+            }
+            mcp_runtime.MCPManager._validate_tool_schema(
+                valid_header_schema, modern=True,
+            )
+            invalid_header_schemas = [
+                {
+                    "type": "object",
+                    "properties": {
+                        "tenant": {"type": "string", "x-mcp-header": "Bad Header"},
+                    },
+                },
+                {
+                    "type": "object",
+                    "properties": {
+                        "tenant": {"type": "array", "x-mcp-header": "Tenant"},
+                    },
+                },
+                {
+                    "type": "object",
+                    "properties": {"tenant": {"type": "string"}},
+                    "allOf": [{"properties": {
+                        "tenant": {"type": "string", "x-mcp-header": "Tenant"},
+                    }}],
+                },
+            ]
+            for invalid_schema in invalid_header_schemas:
+                try:
+                    mcp_runtime.MCPManager._validate_tool_schema(
+                        invalid_schema, modern=True,
+                    )
+                    raise AssertionError("invalid modern x-mcp-header schema was accepted")
+                except ValueError as error:
+                    assert "x-mcp-header" in str(error)
             names = await manager.refresh_server_tools("modern-fixture")
             tool_name = next(name for name in names if name.endswith("__greet"))
             await manager.search_and_activate(f"select:{tool_name}", context)
@@ -164,14 +202,53 @@ async def _main() -> None:
             original_call_tool = remote_connection.call_tool
             calls_for_input = []
 
-            async def require_input(name, arguments):
-                calls_for_input.append((name, arguments))
+            async def require_input(
+                name,
+                arguments,
+                input_responses=None,
+                request_state=None,
+                elicitation_handler=None,
+            ):
+                calls_for_input.append({
+                    "name": name,
+                    "arguments": arguments,
+                    "input_responses": input_responses,
+                    "request_state": request_state,
+                    "elicitation_handler": elicitation_handler,
+                })
+                if input_responses is not None:
+                    assert request_state == "opaque-state"
+                    assert input_responses["consent"].action == "accept"
+                    return SimpleNamespace(
+                        result_type="complete",
+                        content=[SimpleNamespace(text="Consent recorded.")],
+                        is_error=False,
+                    )
                 return type("InputRequired", (), {
                     "resultType": "input_required",
-                    "inputRequests": {"consent": {"message": "Approve this action?"}},
+                    "inputRequests": {"consent": SimpleNamespace(
+                        mode="form",
+                        message="Approve this action?",
+                        requested_schema={
+                            "type": "object",
+                            "properties": {"approved": {"type": "boolean"}},
+                            "required": ["approved"],
+                        },
+                    )},
                     "requestState": "opaque-state",
                 })()
 
+            async def host_elicitation(request, metadata):
+                assert request.message == "Approve this action?"
+                assert metadata == {
+                    "server_name": "modern-fixture",
+                    "tool_name": tool_name,
+                }
+                return mcp_runtime.mcp_types.ElicitResult(
+                    action="accept", content={"approved": True},
+                )
+
+            context.handle_elicitation = host_elicitation
             remote_connection.call_tool = require_input
             input_required = await execute_tool({
                 "id": "modern-input-required",
@@ -179,16 +256,22 @@ async def _main() -> None:
                 "input": {"name": "Ada"},
             }, context, can_use_tool=lambda _decision: asyncio.sleep(0, result=True))
             remote_connection.call_tool = original_call_tool
-            assert input_required.is_error
-            assert '"status":"input_required"' in input_required.result_message.content
-            assert "Do not replay" in input_required.result_message.content
-            assert calls_for_input == [("greet", {"name": "Ada"})]
+            assert not input_required.is_error
+            assert "Consent recorded." in input_required.result_message.content
+            assert len(calls_for_input) == 2
+            assert all(call["name"] == "greet" for call in calls_for_input)
+            assert all(call["arguments"] == {"name": "Ada"} for call in calls_for_input)
+            assert calls_for_input[0]["input_responses"] is None
+            assert calls_for_input[1]["request_state"] == "opaque-state"
+            assert calls_for_input[1]["input_responses"]["consent"].content == {
+                "approved": True,
+            }
             print("✅ MCP 2 stateless discovery and stdio tool call pass through the direct runtime")
-            print("✅ MCP input-required results are surfaced without replay")
+            print("✅ MCP input-required responses continue with opaque request state")
 
             calls_for_unknown = []
 
-            async def unknown_result(name, arguments):
+            async def unknown_result(name, arguments, **_kwargs):
                 calls_for_unknown.append((name, arguments))
                 return SimpleNamespace(result_type="unsupported-result")
 

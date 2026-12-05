@@ -1,0 +1,344 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Anime.js v4 Character — Emotions & Running</title>
+  <style>
+    * { box-sizing: border-box; font-family: system-ui, -apple-system, sans-serif; }
+    body {
+      margin: 0;
+      min-height: 100vh;
+      display: grid;
+      place-items: center;
+      background: #0f172a;
+      color: #f8fafc;
+    }
+    .stage {
+      width: min(680px, 94vw);
+      background: #1e293b;
+      border: 1px solid #334155;
+      border-radius: 16px;
+      padding: 20px;
+      box-shadow: 0 20px 50px rgba(0, 0, 0, 0.45);
+    }
+    .controls {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 8px;
+      margin-bottom: 14px;
+    }
+    button {
+      background: #334155;
+      color: #f8fafc;
+      border: 1px solid #475569;
+      border-radius: 8px;
+      padding: 8px 14px;
+      font-size: 14px;
+      font-weight: 600;
+      cursor: pointer;
+      transition: background 0.15s ease, transform 0.1s ease;
+    }
+    button:hover { background: #475569; }
+    button.active { background: #38bdf8; color: #0f172a; border-color: #38bdf8; }
+    svg {
+      width: 100%;
+      height: 320px;
+      display: block;
+      background: linear-gradient(180deg, #1e293b 0%, #0f172a 78%, #1e293b 78%);
+      border-radius: 12px;
+      overflow: hidden;
+    }
+    .pivot {
+      transform-box: fill-box;
+    }
+    #leg-l, #leg-r { transform-origin: 50% 0%; }
+    #arm-l, #arm-r { transform-origin: 50% 10%; }
+    #head-group { transform-origin: 50% 90%; }
+    #character { transform-origin: 50% 85%; }
+    #eye-l, #eye-r, #brow-l, #brow-r, #mouth { transform-box: fill-box; transform-origin: center; }
+    .status {
+      margin-top: 10px;
+      font-size: 13px;
+      color: #94a3b8;
+    }
+  </style>
+
+  <script type="importmap">
+    {
+      "imports": {
+        "animejs": "https://cdn.jsdelivr.net/npm/animejs@4.0.0/dist/modules/index.js"
+      }
+    }
+  </script>
+</head>
+<body>
+  <div class="stage">
+    <div class="controls" id="controls">
+      <button data-state="idle" class="active">Idle</button>
+      <button data-state="run">Run</button>
+      <button data-state="happy">Happy</button>
+      <button data-state="angry">Angry</button>
+      <button data-state="surprised">Surprised</button>
+    </div>
+
+    <svg viewBox="0 0 600 300" aria-label="Animated character">
+      <!-- Ground line -->
+      <line x1="20" y1="242" x2="580" y2="242" stroke="#475569" stroke-width="3" stroke-linecap="round" />
+      <ellipse id="shadow" cx="260" cy="244" rx="42" ry="7" fill="rgba(0,0,0,0.45)" />
+
+      <!-- Moving Character Root -->
+      <g id="character" class="pivot">
+        <!-- Back Arm -->
+        <g id="arm-r" class="pivot">
+          <rect x="252" y="132" width="16" height="52" rx="8" fill="#cbd5e1" />
+          <circle cx="260" cy="186" r="9" fill="#fbbf24" />
+        </g>
+
+        <!-- Back Leg -->
+        <g id="leg-r" class="pivot">
+          <rect x="250" y="176" width="18" height="62" rx="9" fill="#1d4ed8" />
+          <rect x="248" y="228" width="26" height="12" rx="6" fill="#f97316" />
+        </g>
+
+        <!-- Torso -->
+        <rect x="234" y="124" width="52" height="62" rx="16" fill="#38bdf8" />
+
+        <!-- Front Leg -->
+        <g id="leg-l" class="pivot">
+          <rect x="236" y="176" width="18" height="62" rx="9" fill="#2563eb" />
+          <rect x="234" y="228" width="26" height="12" rx="6" fill="#fb923c" />
+        </g>
+
+        <!-- Head Group -->
+        <g id="head-group" class="pivot">
+          <circle cx="260" cy="88" r="34" fill="#fde68a" stroke="#f59e0b" stroke-width="2" />
+          <!-- Hair tuft -->
+          <path d="M 242 57 Q 260 40 278 57 Q 262 52 242 57 Z" fill="#0f172a" />
+
+          <!-- Eyebrows -->
+          <line id="brow-l" x1="240" y1="74" x2="254" y2="74" stroke="#0f172a" stroke-width="3.5" stroke-linecap="round" />
+          <line id="brow-r" x1="266" y1="74" x2="280" y2="74" stroke="#0f172a" stroke-width="3.5" stroke-linecap="round" />
+
+          <!-- Eyes -->
+          <circle id="eye-l" cx="247" cy="85" r="5" fill="#0f172a" />
+          <circle id="eye-r" cx="273" cy="85" r="5" fill="#0f172a" />
+
+          <!-- Mouth -->
+          <path id="mouth" d="M 249 102 Q 260 109 271 102" fill="none" stroke="#0f172a" stroke-width="3.5" stroke-linecap="round" />
+        </g>
+
+        <!-- Front Arm -->
+        <g id="arm-l" class="pivot">
+          <rect x="234" y="132" width="16" height="52" rx="8" fill="#e2e8f0" />
+          <circle cx="242" cy="186" r="9" fill="#fbbf24" />
+        </g>
+      </g>
+    </svg>
+
+    <div class="status" id="status">Current state: Idle</div>
+  </div>
+
+  <script type="module">
+    import { animate, createTimeline } from 'animejs';
+
+    const statusEl = document.getElementById('status');
+    const buttons = [...document.querySelectorAll('#controls button')];
+
+    let activeAnims = [];
+
+    function track(instance) {
+      activeAnims.push(instance);
+      return instance;
+    }
+
+    function resetPose() {
+      activeAnims.forEach((anim) => anim.pause());
+      activeAnims = [];
+
+      animate(['#character', '#head-group', '#arm-l', '#arm-r', '#leg-l', '#leg-r'], {
+        x: 0,
+        y: 0,
+        rotate: 0,
+        scale: 1,
+        duration: 180,
+        ease: 'outQuad',
+      });
+
+      animate('#shadow', {
+        x: 0,
+        scaleX: 1,
+        duration: 180,
+        ease: 'outQuad',
+      });
+
+      animate(['#eye-l', '#eye-r'], {
+        scaleX: 1,
+        scaleY: 1,
+        duration: 180,
+        ease: 'outQuad',
+      });
+
+      animate('#brow-l', { rotate: 0, y: 0, duration: 180, ease: 'outQuad' });
+      animate('#brow-r', { rotate: 0, y: 0, duration: 180, ease: 'outQuad' });
+
+      // Neutral smile/line mouth
+      document.getElementById('mouth').setAttribute('d', 'M 249 102 Q 260 109 271 102');
+      animate('#mouth', { scale: 1, y: 0, duration: 180, ease: 'outQuad' });
+    }
+
+    function setState(state) {
+      buttons.forEach((btn) => btn.classList.toggle('active', btn.dataset.state === state));
+      statusEl.textContent = `Current state: ${state[0].toUpperCase() + state.slice(1)}`;
+      resetPose();
+
+      if (state === 'idle') {
+        track(
+          animate('#character', {
+            y: [0, -4, 0],
+            duration: 1600,
+            ease: 'inOutSine',
+            loop: true,
+          })
+        );
+        track(
+          animate('#head-group', {
+            rotate: [-2, 2],
+            duration: 2200,
+            ease: 'inOutSine',
+            loop: true,
+            alternate: true,
+          })
+        );
+      }
+
+      if (state === 'run') {
+        // Patrol left-to-right across the stage
+        track(
+          animate('#character', {
+            x: [-140, 140],
+            duration: 2200,
+            ease: 'inOutSine',
+            loop: true,
+            alternate: true,
+          })
+        );
+        track(
+          animate('#shadow', {
+            x: [-140, 140],
+            scaleX: [0.8, 1.15],
+            duration: 550,
+            ease: 'inOutSine',
+            loop: true,
+            alternate: true,
+          })
+        );
+
+        // Limbs and body bounce cycle
+        const runCycle = createTimeline({
+          loop: true,
+          alternate: true,
+          defaults: { duration: 240, ease: 'inOutQuad' },
+        });
+
+        runCycle
+          .add('#leg-l', { rotate: 42 }, 0)
+          .add('#leg-r', { rotate: -42 }, 0)
+          .add('#arm-l', { rotate: -45 }, 0)
+          .add('#arm-r', { rotate: 45 }, 0)
+          .add('#character', { y: -10, rotate: 7 }, 0)
+          .add('#head-group', { rotate: -5 }, 0);
+
+        track(runCycle);
+      }
+
+      if (state === 'happy') {
+        document.getElementById('mouth').setAttribute('d', 'M 247 100 Q 260 116 273 100');
+        track(
+          animate('#character', {
+            y: [0, -22, 0],
+            scale: [1, 1.05, 1],
+            duration: 520,
+            ease: 'outBack',
+            loop: true,
+            loopDelay: 250,
+          })
+        );
+        track(
+          animate('#brow-l', { y: -4, rotate: -6, duration: 300, ease: 'outQuad' })
+        );
+        track(
+          animate('#brow-r', { y: -4, rotate: 6, duration: 300, ease: 'outQuad' })
+        );
+        track(
+          animate('#arm-l', { rotate: -120, duration: 400, ease: 'outBack' })
+        );
+        track(
+          animate('#arm-r', { rotate: 120, duration: 400, ease: 'outBack' })
+        );
+      }
+
+      if (state === 'angry') {
+        document.getElementById('mouth').setAttribute('d', 'M 248 108 Q 260 99 272 108');
+        track(
+          animate('#brow-l', { rotate: 22, y: 3, duration: 250, ease: 'outQuad' })
+        );
+        track(
+          animate('#brow-r', { rotate: -22, y: 3, duration: 250, ease: 'outQuad' })
+        );
+        track(
+          animate(['#eye-l', '#eye-r'], {
+            scaleY: 0.65,
+            scaleX: 1.15,
+            duration: 250,
+            ease: 'outQuad',
+          })
+        );
+        track(
+          animate('#character', {
+            x: [-5, 5],
+            rotate: [-2, 2],
+            duration: 110,
+            ease: 'inOutSine',
+            loop: true,
+            alternate: true,
+          })
+        );
+      }
+
+      if (state === 'surprised') {
+        document.getElementById('mouth').setAttribute('d', 'M 254 103 A 6 7 0 1 0 266 103 A 6 7 0 1 0 254 103');
+        track(
+          animate(['#eye-l', '#eye-r'], {
+            scale: 1.45,
+            duration: 240,
+            ease: 'outBack',
+          })
+        );
+        track(
+          animate(['#brow-l', '#brow-r'], {
+            y: -7,
+            duration: 240,
+            ease: 'outBack',
+          })
+        );
+        track(
+          animate('#character', {
+            y: [0, -14, 0],
+            scale: [1, 0.95, 1.04, 1],
+            duration: 450,
+            ease: 'outQuad',
+          })
+        );
+      }
+    }
+
+    buttons.forEach((btn) => {
+      btn.addEventListener('click', () => setState(btn.dataset.state));
+    });
+
+    // Start in idle
+    setState('idle');
+  </script>
+</body>
+</html>

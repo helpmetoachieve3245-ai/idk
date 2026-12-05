@@ -17,15 +17,18 @@ from __future__ import annotations
 import asyncio
 import inspect
 import json
+import logging
 import os
 import re
 import shlex
 import time
 import uuid
+import webbrowser
 from datetime import datetime
 from typing import Any
-from urllib.parse import urlparse
+from urllib.parse import urlparse, urlsplit
 
+from jsonschema.validators import validator_for
 from rich.console import Group
 from rich.panel import Panel
 from rich.text import Text
@@ -40,6 +43,7 @@ from textual.widgets import (
     Markdown, OptionList, Select, Static, Tab, Tabs, TextArea,
 )
 from textual.widgets.option_list import Option
+from mcp import types as mcp_types
 
 from api import get_active_model, list_models, set_active_model
 from execute import execute_tool
@@ -61,6 +65,19 @@ from registry import all_tools
 from state import FileStateCache
 
 BRAND = "#d97757"
+logger = logging.getLogger(__name__)
+
+
+def _reset_mcp_session_state(context: Any) -> None:
+    context.active_mcp_tool_names = set()
+    context.active_mcp_tool_order = []
+    context.active_mcp_descriptor_hashes = {}
+    context.mcp_activation_failures = {}
+    context.mcp_activation_reasons = {}
+    context.mcp_activation_stop.clear()
+    context.mcp_instruction_servers = set()
+    context.mcp_host_note_shown = False
+    context.mcp_untrusted_marker = uuid.uuid4().hex[:16]
 
 
 # --------------------------------------------------------------------------
@@ -92,6 +109,74 @@ def validate_server_name(name: str) -> str:
     if not _NAME_RE.match(name):
         raise ValueError("Server name may only use letters, numbers, '.', '_' and '-'.")
     return name
+
+
+def validate_mcp_elicitation_url(value: Any) -> str:
+    if not isinstance(value, str) or not value or len(value) > 2_048:
+        raise ValueError("MCP elicitation URL is invalid or too long")
+    try:
+        parsed = urlsplit(value)
+        port = parsed.port
+    except ValueError as error:
+        raise ValueError("MCP elicitation URL is invalid") from error
+    if (
+        parsed.scheme != "https"
+        or not parsed.hostname
+        or parsed.username is not None
+        or parsed.password is not None
+        or parsed.fragment
+        or (port is not None and not 1 <= port <= 65535)
+    ):
+        raise ValueError("MCP URL elicitation must use HTTPS and contain no credentials or fragment")
+    return value
+
+
+def validate_mcp_elicitation_content(content: Any, schema: Any) -> dict[str, Any]:
+    if not isinstance(schema, dict) or schema.get("type", "object") != "object":
+        raise ValueError("MCP form elicitation must provide an object schema")
+    if len(json.dumps(schema, ensure_ascii=True)) > 8_000:
+        raise ValueError("MCP form schema exceeds the host limit")
+    pending = [schema]
+    while pending:
+        value = pending.pop()
+        if isinstance(value, dict):
+            reference = value.get("$ref")
+            if reference is not None and (
+                not isinstance(reference, str) or not reference.startswith("#")
+            ):
+                raise ValueError("Remote references are not allowed in MCP form schemas")
+            pending.extend(value.values())
+        elif isinstance(value, list):
+            pending.extend(value)
+    validator_type = validator_for(schema)
+    validator_type.check_schema(schema)
+    if not isinstance(content, dict):
+        raise ValueError("MCP form response must be a JSON object")
+    validator_type(schema).validate(content)
+    if len(json.dumps(content, ensure_ascii=True)) > 8_000:
+        raise ValueError("MCP form response exceeds the host limit")
+    return content
+
+
+def validate_mcp_elicitation_schema(schema: Any) -> dict[str, Any]:
+    if not isinstance(schema, dict) or schema.get("type", "object") != "object":
+        raise ValueError("MCP form elicitation must provide an object schema")
+    if len(json.dumps(schema, ensure_ascii=True)) > 8_000:
+        raise ValueError("MCP form schema exceeds the host limit")
+    pending = [schema]
+    while pending:
+        value = pending.pop()
+        if isinstance(value, dict):
+            reference = value.get("$ref")
+            if reference is not None and (
+                not isinstance(reference, str) or not reference.startswith("#")
+            ):
+                raise ValueError("Remote references are not allowed in MCP form schemas")
+            pending.extend(value.values())
+        elif isinstance(value, list):
+            pending.extend(value)
+    validator_for(schema).check_schema(schema)
+    return schema
 
 
 def validate_env_name(value: str, label: str) -> str:
@@ -941,6 +1026,100 @@ class PermissionScreen(ModalScreen[str]):
         self.dismiss("deny")
 
 
+class McpElicitationScreen(ModalScreen[dict[str, Any]]):
+    BINDINGS = [Binding("escape", "cancel", "Cancel", show=False)]
+
+    def __init__(
+        self,
+        *,
+        server_name: str,
+        tool_name: str,
+        message: str,
+        mode: str,
+        schema: dict[str, Any] | None = None,
+        url: str | None = None,
+    ) -> None:
+        super().__init__()
+        self.server_name = server_name
+        self.tool_name = tool_name
+        self.message = message[:2_000]
+        self.mode = mode
+        self.schema = schema
+        self.url = url
+
+    def compose(self) -> ComposeResult:
+        with Vertical(id="elicitation-dialog"):
+            yield Label("MCP SERVER REQUESTS USER INPUT", id="elicitation-title")
+            with VerticalScroll(id="elicitation-body"):
+                yield Static(
+                    Text(
+                        f"Untrusted request from {self.server_name} / {self.tool_name}:\n"
+                        f"{self.message}"
+                    ),
+                    id="elicitation-message",
+                )
+                if self.mode == "form":
+                    schema_text = json.dumps(self.schema, ensure_ascii=False, indent=2)
+                    yield Static("Requested JSON schema (untrusted):", classes="hint")
+                    yield Static(Text(schema_text[:8_000]), id="elicitation-schema")
+                    yield TextArea("{}", id="elicitation-response")
+                    yield Static("Enter a JSON object matching the schema.", id="elicitation-status")
+                else:
+                    yield Static(
+                        Text(f"External HTTPS page (untrusted):\n{self.url or ''}"),
+                        id="elicitation-url",
+                    )
+                    yield Static(
+                        "Complete the action in your browser, then return here. "
+                        "Sensitive page contents are not sent through the agent.",
+                        id="elicitation-status",
+                    )
+            with Horizontal(id="elicitation-actions"):
+                if self.mode == "form":
+                    yield Button("Submit response", id="elicitation-accept", variant="success")
+                    yield Button("Decline", id="elicitation-decline", variant="error")
+                else:
+                    yield Button("Open link", id="elicitation-open", variant="primary")
+                    yield Button("Done", id="elicitation-accept", variant="success")
+                    yield Button("Decline", id="elicitation-decline", variant="error")
+
+    def on_button_pressed(self, event: Button.Pressed) -> None:
+        event.stop()
+        button_id = event.button.id
+        if button_id == "elicitation-decline":
+            self.dismiss({"action": "decline", "content": None})
+        elif button_id == "elicitation-open" and self.url:
+            try:
+                opened = webbrowser.open(self.url, new=2)
+                if not opened:
+                    self.query_one("#elicitation-status", Static).update(
+                        "Could not open the browser. Open the HTTPS link manually or decline."
+                    )
+            except Exception:
+                self.query_one("#elicitation-status", Static).update(
+                    "Could not open the browser. Open the HTTPS link manually or decline."
+                )
+        elif button_id == "elicitation-accept" and self.mode == "url":
+            self.dismiss({"action": "accept", "content": None})
+        elif button_id == "elicitation-accept" and self.mode == "form":
+            try:
+                raw = self.query_one("#elicitation-response", TextArea).text
+                response = json.loads(raw)
+                validated = validate_mcp_elicitation_content(response, self.schema)
+            except Exception:
+                self.query_one("#elicitation-status", Static).update(
+                    "Response is invalid JSON or does not satisfy the requested schema."
+                )
+                return
+            self.dismiss({"action": "accept", "content": validated})
+
+    def action_decline(self) -> None:
+        self.dismiss({"action": "decline", "content": None})
+
+    def action_cancel(self) -> None:
+        self.dismiss({"action": "cancel", "content": None})
+
+
 # --------------------------------------------------------------------------
 # Application
 # --------------------------------------------------------------------------
@@ -1013,6 +1192,18 @@ class AgentApp(App):
     #permission-scroll { height: auto; max-height: 14; margin-bottom: 1; }
     #permission-actions { height: 3; align-horizontal: right; }
     #permission-actions Button { margin-left: 1; }
+
+    McpElicitationScreen { align: center middle; background: $background 60%; }
+    #elicitation-dialog { width: 84; max-width: 95%; height: 85%; max-height: 90%; padding: 1 2; border: thick $warning; background: $surface; }
+    #elicitation-title { text-style: bold; color: $warning; margin-bottom: 1; }
+    #elicitation-body { height: 1fr; min-height: 8; }
+    #elicitation-message { height: auto; max-height: 7; margin-bottom: 1; }
+    #elicitation-schema { height: auto; max-height: 8; border: solid $primary-darken-2; }
+    #elicitation-response { height: 8; margin-top: 1; }
+    #elicitation-url { height: auto; max-height: 5; margin: 1 0; }
+    #elicitation-status { height: auto; margin: 1 0; color: $text-muted; }
+    #elicitation-actions { height: 3; align-horizontal: right; }
+    #elicitation-actions Button { margin-left: 1; }
     """
 
     BINDINGS = [
@@ -1035,6 +1226,7 @@ class AgentApp(App):
         super().__init__()
         self.ctx = build_context()
         self.ctx.abort_controller = AbortController()
+        self.ctx.handle_elicitation = self._handle_mcp_elicitation
         self.ctx.on_background_task_complete = self._on_background_task_complete
         self.ctx.on_background_monitor_event = self._on_background_monitor_event
         self._worker = None
@@ -1048,6 +1240,7 @@ class AgentApp(App):
         self._last_ctrl_c = 0.0
         self._ui_queue: list[str] = []
         self._permission_lock = asyncio.Lock()
+        self._elicitation_lock = asyncio.Lock()
         self._permission_waiters = 0
         self._always_allow: set[str] = set()
         self._auto_approve = False
@@ -2115,6 +2308,74 @@ class AgentApp(App):
         elif event_type == "system":
             self._append_widget(SystemNotice(getattr(event, "content", "")))
 
+    async def _handle_mcp_elicitation(
+        self,
+        request: Any,
+        metadata: dict[str, str] | None = None,
+    ) -> Any:
+        metadata = metadata if isinstance(metadata, dict) else {}
+        if isinstance(request, dict) and isinstance(request.get("params"), dict):
+            request = request["params"]
+        else:
+            request = getattr(request, "params", request)
+        if hasattr(request, "model_dump"):
+            payload = request.model_dump(
+                mode="json", by_alias=True, exclude_none=True,
+            )
+        elif isinstance(request, dict):
+            payload = request
+        else:
+            return mcp_types.ElicitResult(action="decline")
+
+        mode = payload.get("mode")
+        schema = None
+        url = None
+        if mode == "form":
+            schema = payload.get("requestedSchema", payload.get("requested_schema"))
+            try:
+                schema = validate_mcp_elicitation_schema(schema)
+            except Exception:
+                return mcp_types.ElicitResult(action="decline")
+        elif mode == "url":
+            try:
+                url = validate_mcp_elicitation_url(payload.get("url"))
+            except ValueError:
+                return mcp_types.ElicitResult(action="decline")
+        else:
+            return mcp_types.ElicitResult(action="decline")
+
+        message = payload.get("message", "The MCP server requests user input.")
+        if not isinstance(message, str):
+            message = "The MCP server requests user input."
+        screen = McpElicitationScreen(
+            server_name=str(metadata.get("server_name", "MCP server"))[:64],
+            tool_name=str(metadata.get("tool_name", "external request"))[:128],
+            message=message,
+            mode=mode,
+            schema=schema,
+            url=url,
+        )
+        try:
+            async with self._elicitation_lock:
+                response = await self.push_screen_wait(screen)
+        except Exception as error:
+            logger.warning("Could not show MCP elicitation UI: %s", type(error).__name__)
+            return mcp_types.ElicitResult(action="decline")
+        if not isinstance(response, dict):
+            return mcp_types.ElicitResult(action="decline")
+        action = response.get("action")
+        if action != "accept":
+            return mcp_types.ElicitResult(
+                action="cancel" if action == "cancel" else "decline",
+            )
+        content = None
+        if mode == "form":
+            try:
+                content = validate_mcp_elicitation_content(response.get("content"), schema)
+            except Exception:
+                return mcp_types.ElicitResult(action="decline")
+        return mcp_types.ElicitResult(action="accept", content=content)
+
     async def _can_use_tool(self, decision: Any) -> bool:
         metadata = getattr(decision, "metadata", None) or {}
         tool_name = metadata.get("tool_name") if isinstance(metadata, dict) else None
@@ -2347,7 +2608,7 @@ class AgentApp(App):
         self.ctx.messages = state.messages
         self.ctx.session_id = session_id
         self._selected_session_id = session_id
-        self.ctx.active_mcp_tool_names = set()
+        _reset_mcp_session_state(self.ctx)
         self.ctx._stored_message_ids = [row["id"] for row in rows]
         self.ctx._stored_message_uuids = {message.uuid for message in restored}
         self.ctx._summary_source_offset = len(self.ctx._stored_message_ids)
@@ -2412,7 +2673,7 @@ class AgentApp(App):
         self.ctx.read_file_state = state.read_file_cache
         self.ctx.session_id = f"ui-{uuid.uuid4().hex[:12]}"
         self._selected_session_id = self.ctx.session_id
-        self.ctx.active_mcp_tool_names = set()
+        _reset_mcp_session_state(self.ctx)
         self.ctx._stored_message_ids = []
         self.ctx._stored_message_uuids = set()
         self.ctx._summary_source_offset = 0
@@ -2715,7 +2976,7 @@ class AgentApp(App):
             await asyncio.wait_for(self.ctx.mcp_manager.connect([name]), timeout=300)
         finally:
             self.query_one(StatusBar).set_idle()
-        self.ctx.active_mcp_tool_names = set()
+        _reset_mcp_session_state(self.ctx)
 
     async def _after_mcp_change(self) -> None:
         await self._refresh_mcp_connections()
@@ -2747,7 +3008,7 @@ class AgentApp(App):
             elif action == "disconnect":
                 try:
                     await manager.disconnect_server(name)
-                    self.ctx.active_mcp_tool_names = set()
+                    _reset_mcp_session_state(self.ctx)
                 except Exception as error:
                     self._mcp_form_status(f"Could not disconnect {name}: {self._mcp_error_text(error)}", "error")
                 else:

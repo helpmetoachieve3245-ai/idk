@@ -1088,9 +1088,7 @@ class Store:
             raise ValueError("MCP catalog snapshot metadata is invalid or oversized")
 
         clean_descriptors = []
-        descriptor_fields = {
-            "tool_name", "remote_name", "description", "input_schema", "task_support",
-        }
+        descriptor_fields = {"tool_name", "remote_name", "description", "input_schema"}
         for descriptor in descriptors:
             if not isinstance(descriptor, dict) or set(descriptor) - descriptor_fields:
                 raise ValueError("MCP catalog descriptor contains unsupported fields")
@@ -1098,14 +1096,12 @@ class Store:
             remote_name = descriptor.get("remote_name")
             description = descriptor.get("description", "")
             input_schema = descriptor.get("input_schema")
-            task_support = descriptor.get("task_support")
             if (
                 not isinstance(tool_name, str) or not tool_name or len(tool_name) > 128
                 or not isinstance(remote_name, str) or not remote_name or len(remote_name) > 128
                 or not isinstance(description, str) or len(description) > 2_000
                 or not isinstance(input_schema, dict)
                 or len(json.dumps(input_schema, ensure_ascii=True)) > 64_000
-                or task_support not in {None, "optional", "required"}
             ):
                 raise ValueError("MCP catalog descriptor is invalid or oversized")
             clean_descriptors.append({
@@ -1113,7 +1109,6 @@ class Store:
                 "remote_name": remote_name,
                 "description": description,
                 "input_schema": input_schema,
-                "task_support": task_support,
             })
 
         payload = {

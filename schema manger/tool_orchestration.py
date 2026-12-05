@@ -127,6 +127,10 @@ async def run_tools(
     context.
     """
     current_context = tool_use_context
+    current_context._mcp_active_at_step_start = set(
+        getattr(current_context, "active_mcp_tool_names", set())
+    )
+    current_context._mcp_activation_step_id = object()
 
     for batch in partition_tool_calls(tool_use_messages, current_context):
         if batch.is_concurrency_safe:

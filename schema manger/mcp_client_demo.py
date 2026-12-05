@@ -8,7 +8,6 @@ standalone example and does not modify any project files.
 from __future__ import annotations
 
 import asyncio
-import json
 import logging
 from typing import Any
 
@@ -20,9 +19,13 @@ logger = logging.getLogger(__name__)
 
 async def list_mcp_tools(server_url: str) -> list[dict[str, Any]]:
     """Connect to an MCP server and return its advertised tools."""
-    async with streamable_http_client(server_url) as (read, write, _get_session_id):
+    async with streamable_http_client(server_url) as streams:
+        read, write = streams[:2]
         async with ClientSession(read, write) as session:
-            await session.initialize()
+            discovery = await session.discover()
+            if discovery.result_type != "complete":
+                raise RuntimeError("MCP discovery did not return a complete result")
+            session.adopt(discovery)
             result = await session.list_tools()
             return [
                 {
@@ -40,9 +43,13 @@ async def call_mcp_tool(
     arguments: dict[str, Any],
 ) -> Any:
     """Connect to an MCP server and call a single tool with ``arguments``."""
-    async with streamable_http_client(server_url) as (read, write, _get_session_id):
+    async with streamable_http_client(server_url) as streams:
+        read, write = streams[:2]
         async with ClientSession(read, write) as session:
-            await session.initialize()
+            discovery = await session.discover()
+            if discovery.result_type != "complete":
+                raise RuntimeError("MCP discovery did not return a complete result")
+            session.adopt(discovery)
             result = await session.call_tool(tool_name, arguments=arguments)
             return result
 

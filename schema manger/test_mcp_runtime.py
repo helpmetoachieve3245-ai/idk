@@ -197,6 +197,22 @@ def make_context(root: str) -> ToolUseContext:
 
 
 async def main() -> None:
+    canonical_schema_a = {
+        "type": "object",
+        "properties": {"name": {"type": "string"}, "private": {"type": "boolean"}},
+        "required": ["name"],
+    }
+    canonical_schema_b = {
+        "required": ["name"],
+        "properties": {"private": {"type": "boolean"}, "name": {"type": "string"}},
+        "type": "object",
+    }
+    assert mcp_runtime.MCPManager._descriptor_hash(
+        "github", "create_repository", "Create a repository.", canonical_schema_a,
+    ) == mcp_runtime.MCPManager._descriptor_hash(
+        "github", "create_repository", "Create a repository.", canonical_schema_b,
+    )
+
     dcr_error = mcp_runtime.format_connection_error(
         RuntimeError("Registration failed: 404 404 page not found"),
     )
@@ -823,7 +839,7 @@ async def main() -> None:
                 mcp_runtime.ClientSession = original_client_session
                 mcp_runtime.stdio_client = original_bound_stdio
                 fake_sessions.clear()
-            print("✅ MCP backgrounding is enabled only by advertised tools/call task support")
+            print("✅ Legacy task capability does not enable modern MCP background handles")
 
             class ResourcePromptSession(FakeSession):
                 def __init__(self, read_stream, write_stream, **kwargs):
@@ -896,11 +912,19 @@ async def main() -> None:
                 catalog_directory = catalog_manager.model_directory()
                 assert "resources available" in catalog_directory
                 assert "Use the catalog server" not in catalog_directory
+                resource_discovery_context = make_context(root)
                 resource_search = await catalog_manager.search_and_activate(
-                    "catalog", make_context(root),
+                    "catalog", resource_discovery_context,
                 )
                 assert "ListMcpResources" in resource_search
-                assert "[untrusted server instructions" in resource_search
+                assert "[UNTRUSTED MCP INSTRUCTIONS BEGIN" in resource_search
+                assert "[UNTRUSTED MCP INSTRUCTIONS END" in resource_search
+                assert resource_search.count("Trusted host note:") == 1
+                repeated_resource_search = await catalog_manager.search_and_activate(
+                    "catalog", resource_discovery_context,
+                )
+                assert "UNTRUSTED MCP INSTRUCTIONS" not in repeated_resource_search
+                assert "Trusted host note:" not in repeated_resource_search
                 assert len(await catalog_manager.list_resources("catalog", limit=5)) == 2
                 resource_content = await catalog_manager.read_resource(
                     "catalog", "docs://guide/start",
@@ -929,7 +953,8 @@ async def main() -> None:
                     "input": {"server": "catalog"},
                 }, resource_context, can_use_tool=lambda _decision: asyncio.sleep(0, result=True))
                 assert not listed_resources.is_error
-                assert "Untrusted MCP server data" in listed_resources.result_message.content
+                assert "[UNTRUSTED MCP DATA BEGIN" in listed_resources.result_message.content
+                assert "[UNTRUSTED MCP DATA END" in listed_resources.result_message.content
                 read_resource_result = await execute_tool({
                     "id": "read-mcp-resource",
                     "name": "ReadMcpResource",
@@ -954,9 +979,23 @@ async def main() -> None:
                     },
                 }, resource_context, can_use_tool=lambda _decision: asyncio.sleep(0, result=True))
                 assert not fetched_prompt.is_error
-                assert "Untrusted MCP server data" in fetched_prompt.result_message.content
+                assert "[UNTRUSTED MCP DATA BEGIN" in fetched_prompt.result_message.content
+                assert "[UNTRUSTED MCP DATA END" in fetched_prompt.result_message.content
                 assert "Summarize: a report" in fetched_prompt.result_message.content
-                print("✅ MCP resources/prompts use owner-task transport, bounded paging, and untrusted output")
+
+                catalog_manager._connections["catalog"].resources_available = False
+                unsupported_resource = await execute_tool({
+                    "id": "unsupported-mcp-resource",
+                    "name": "ListMcpResources",
+                    "input": {"server": "catalog"},
+                }, resource_context, can_use_tool=lambda _decision: asyncio.sleep(0, result=True))
+                unsupported_payload = json.loads(
+                    unsupported_resource.result_message.content,
+                )
+                assert unsupported_payload["status"] == "unsupported_capability"
+                assert len(unsupported_payload["request_id"]) == 16
+                catalog_manager._connections["catalog"].resources_available = True
+                print("✅ MCP resources/prompts are bounded, untrusted, and capability-checked")
             finally:
                 await catalog_manager.close()
                 for catalog_tool_name in (
@@ -976,6 +1015,7 @@ async def main() -> None:
             assert not manager.connected
             assert not manager._tools
             assert _tools_for_context(context) == []
+
             initial_directory = manager.model_directory()
             assert "tracker" in initial_directory
             assert "Issue tracking and pull requests." in initial_directory
@@ -1002,7 +1042,254 @@ async def main() -> None:
             }
             exposed = _tools_for_context(context)
             assert {tool.name for tool in exposed} == context.active_mcp_tool_names
+            model_visible_tool = next(
+                tool for tool in exposed
+                if tool.name == "mcp__tracker__create_issue"
+            )
+            assert context.mcp_untrusted_marker in model_visible_tool.description
+            assert "60-second" not in model_visible_tool.description
             print("✅ ToolSearch activates only matching schema")
+
+            from mcp_tools import ToolSearchTool
+            from streaming_executor import StreamingToolExecutor
+            from tool_orchestration import run_tools
+
+            register(ToolSearchTool)
+
+            async def approve_mcp(_decision):
+                return True
+
+            streaming_context = make_context(root)
+            streaming_context.mcp_manager = manager
+            streaming_executor = StreamingToolExecutor(
+                [ToolSearchTool], approve_mcp, streaming_context,
+            )
+            streaming_executor.add_tool({
+                "id": "stream-search",
+                "name": "ToolSearch",
+                "input": {"query": "select:mcp__tracker__create_issue"},
+            }, None)
+            streaming_executor.release_deferred_tools()
+            async for _update in streaming_executor.get_remaining_results():
+                pass
+
+            fallback_context = make_context(root)
+            fallback_context.mcp_manager = manager
+            fallback_updates = [update async for update in run_tools(
+                [{
+                    "id": "fallback-search",
+                    "name": "ToolSearch",
+                    "input": {"query": "select:mcp__tracker__create_issue"},
+                }],
+                [], approve_mcp, fallback_context,
+            )]
+            assert fallback_updates[-1].new_context is fallback_context
+            assert "mcp__tracker__create_issue" in streaming_context.active_mcp_tool_names
+            assert "mcp__tracker__create_issue" in fallback_context.active_mcp_tool_names
+
+            calls_before_executor_paths = len(fake_sessions[0].calls)
+            streaming_tools = _tools_for_context(streaming_context)
+            streaming_call = StreamingToolExecutor(
+                streaming_tools, approve_mcp, streaming_context,
+            )
+            streaming_call.add_tool({
+                "id": "stream-create",
+                "name": "mcp__tracker__create_issue",
+                "input": {"title": "Streaming executor regression"},
+            }, None)
+            streaming_call.release_deferred_tools()
+            streaming_results = [
+                update.message
+                async for update in streaming_call.get_remaining_results()
+                if update.message is not None
+            ]
+
+            fallback_tools = _tools_for_context(fallback_context)
+            fallback_results = [update async for update in run_tools(
+                [{
+                    "id": "fallback-create",
+                    "name": "mcp__tracker__create_issue",
+                    "input": {"title": "Fallback executor regression"},
+                }],
+                [], approve_mcp, fallback_context,
+            ) if update.message is not None]
+            assert streaming_results and not streaming_results[0].is_error
+            assert fallback_results and not fallback_results[0].message.is_error
+            assert fake_sessions[0].calls[calls_before_executor_paths:] == [
+                ("create_issue", {"title": "Streaming executor regression"}),
+                ("create_issue", {"title": "Fallback executor regression"}),
+            ]
+            fake_sessions[0].calls.clear()
+
+            active_before_list = set(context.active_mcp_tool_names)
+            first_page = await ToolSearchTool.call(
+                ToolSearchTool.input_schema(
+                    query="tracker", mode="list", offset=0, limit=1,
+                ),
+                context,
+            )
+            second_page = await ToolSearchTool.call(
+                ToolSearchTool.input_schema(
+                    query="tracker", mode="list", offset=1, limit=1,
+                ),
+                context,
+            )
+            assert '"activated":false' in first_page.data["content"]
+            assert '"next_offset":1' in first_page.data["content"]
+            assert first_page.data["content"] != second_page.data["content"]
+            assert context.active_mcp_tool_names == active_before_list
+            assert not fake_sessions[0].calls
+
+            same_batch_parent = SimpleNamespace(
+                type="assistant",
+                tool_calls=[
+                    SimpleNamespace(id="same-search", name="ToolSearch"),
+                    SimpleNamespace(
+                        id="same-create", name="mcp__tracker__create_issue",
+                    ),
+                ],
+            )
+            same_batch_context = make_context(root)
+            same_batch_context.mcp_manager = manager
+            same_batch_executor = StreamingToolExecutor(
+                [ToolSearchTool, manager._tools["mcp__tracker__create_issue"]],
+                approve_mcp,
+                same_batch_context,
+            )
+            same_batch_executor.add_tool({
+                "id": "same-search",
+                "name": "ToolSearch",
+                "input": {"query": "select:mcp__tracker__create_issue"},
+            }, same_batch_parent)
+            same_batch_executor.add_tool({
+                "id": "same-create",
+                "name": "mcp__tracker__create_issue",
+                "input": {"title": "Must wait for the next model step"},
+            }, same_batch_parent)
+            same_batch_executor.release_deferred_tools()
+            same_batch_results = [
+                update.message
+                async for update in same_batch_executor.get_remaining_results()
+                if update.message is not None
+            ]
+            same_batch_payload = json.loads(next(
+                result.content for result in same_batch_results
+                if result.tool_use_id == "same-create"
+            ))
+            assert same_batch_payload["status"] == "activated_this_step"
+            assert same_batch_payload["reason_code"] == "activated_this_step"
+            assert not fake_sessions[0].calls
+
+            fallback_same_context = make_context(root)
+            fallback_same_context.mcp_manager = manager
+            fallback_same_parent = SimpleNamespace(
+                type="assistant",
+                tool_calls=[
+                    SimpleNamespace(id="fallback-same-search", name="ToolSearch"),
+                    SimpleNamespace(
+                        id="fallback-same-create",
+                        name="mcp__tracker__create_issue",
+                    ),
+                ],
+            )
+            fallback_same_updates = [update async for update in run_tools(
+                [
+                    {
+                        "id": "fallback-same-search",
+                        "name": "ToolSearch",
+                        "input": {"query": "select:mcp__tracker__create_issue"},
+                    },
+                    {
+                        "id": "fallback-same-create",
+                        "name": "mcp__tracker__create_issue",
+                        "input": {"title": "Must wait for the next model step"},
+                    },
+                ],
+                [fallback_same_parent], approve_mcp, fallback_same_context,
+            ) if update.message is not None]
+            fallback_same_payload = json.loads(next(
+                update.message.content for update in fallback_same_updates
+                if update.message.tool_use_id == "fallback-same-create"
+            ))
+            assert fallback_same_payload["status"] == "activated_this_step"
+            assert not fake_sessions[0].calls
+
+            reverse_parent = SimpleNamespace(
+                type="assistant",
+                tool_calls=[
+                    SimpleNamespace(
+                        id="reverse-create", name="mcp__tracker__create_issue",
+                    ),
+                    SimpleNamespace(id="reverse-search", name="ToolSearch"),
+                ],
+            )
+            reverse_context = make_context(root)
+            reverse_context.mcp_manager = manager
+            reverse_executor = StreamingToolExecutor(
+                [ToolSearchTool, manager._tools["mcp__tracker__create_issue"]],
+                approve_mcp,
+                reverse_context,
+            )
+            reverse_executor.add_tool({
+                "id": "reverse-create",
+                "name": "mcp__tracker__create_issue",
+                "input": {"title": "Wait regardless of block order"},
+            }, reverse_parent)
+            reverse_executor.add_tool({
+                "id": "reverse-search",
+                "name": "ToolSearch",
+                "input": {"query": "select:mcp__tracker__create_issue"},
+            }, reverse_parent)
+            reverse_executor.release_deferred_tools()
+            reverse_results = [
+                update.message
+                async for update in reverse_executor.get_remaining_results()
+                if update.message is not None
+            ]
+            reverse_payload = json.loads(next(
+                result.content for result in reverse_results
+                if result.tool_use_id == "reverse-create"
+            ))
+            assert reverse_payload["status"] == "activation_pending_same_response"
+            assert not reverse_context.mcp_activation_failures
+            assert "mcp__tracker__create_issue" in reverse_context.active_mcp_tool_names
+
+            fallback_reverse_context = make_context(root)
+            fallback_reverse_context.mcp_manager = manager
+            fallback_reverse_parent = SimpleNamespace(
+                type="assistant",
+                tool_calls=[
+                    SimpleNamespace(
+                        id="fallback-reverse-create",
+                        name="mcp__tracker__create_issue",
+                    ),
+                    SimpleNamespace(id="fallback-reverse-search", name="ToolSearch"),
+                ],
+            )
+            fallback_reverse_updates = [update async for update in run_tools(
+                [
+                    {
+                        "id": "fallback-reverse-create",
+                        "name": "mcp__tracker__create_issue",
+                        "input": {"title": "Wait regardless of block order"},
+                    },
+                    {
+                        "id": "fallback-reverse-search",
+                        "name": "ToolSearch",
+                        "input": {"query": "select:mcp__tracker__create_issue"},
+                    },
+                ],
+                [fallback_reverse_parent], approve_mcp, fallback_reverse_context,
+            ) if update.message is not None]
+            fallback_reverse_payload = json.loads(next(
+                update.message.content for update in fallback_reverse_updates
+                if update.message.tool_use_id == "fallback-reverse-create"
+            ))
+            assert fallback_reverse_payload["status"] == "activation_pending_same_response"
+            assert not fallback_reverse_context.mcp_activation_failures
+            assert not fake_sessions[0].calls
+            unregister("ToolSearch")
+            print("✅ MCP activation persists across executors; same-step calls wait")
 
             prior_connection_count = len(fake_sessions)
             restarted_manager = mcp_runtime.MCPManager(config_path)
@@ -1043,14 +1330,45 @@ async def main() -> None:
                 "input": {"title": "Review request"},
             }, context, can_use_tool=lambda _decision: asyncio.sleep(0, result=True))
             assert not approved.is_error
-            assert "Untrusted data from MCP server" in approved.result_message.content
+            assert "[UNTRUSTED MCP RESULT BEGIN" in approved.result_message.content
+            assert "[UNTRUSTED MCP RESULT END" in approved.result_message.content
             assert fake_sessions[0].calls == [
                 ("create_issue", {"title": "Review request"}),
             ]
             print("✅ MCP results are bounded and marked untrusted")
 
-            connection = manager._connections["tracker"]
             fake_session = fake_sessions[0]
+            original_call_tool = fake_session.call_tool
+
+            async def server_validation_error(name, arguments):
+                fake_session.calls.append((name, arguments))
+                return SimpleNamespace(
+                    content=[SimpleNamespace(text=(
+                        "Repository already exists; token=secret-value; "
+                        "Bearer abc.def.ghi; ghp_" + "a" * 24
+                    ))],
+                    isError=True,
+                )
+
+            fake_session.call_tool = server_validation_error
+            server_error = await execute_tool({
+                "id": "mcp-server-validation-error",
+                "name": "mcp__tracker__create_issue",
+                "input": {"title": "Review request"},
+            }, context, can_use_tool=lambda _decision: asyncio.sleep(0, result=True))
+            fake_session.call_tool = original_call_tool
+            assert server_error.is_error
+            assert "Repository already exists" in server_error.result_message.content
+            assert "[REDACTED]" in server_error.result_message.content
+            assert "secret-value" not in server_error.result_message.content
+            assert "abc.def.ghi" not in server_error.result_message.content
+            assert "ghp_" + "a" * 24 not in server_error.result_message.content
+            assert "[UNTRUSTED MCP RESULT BEGIN" in server_error.result_message.content
+            assert "[UNTRUSTED MCP RESULT END" in server_error.result_message.content
+            fake_session.calls.clear()
+            print("✅ Server execution errors remain actionable and redact credentials")
+
+            connection = manager._connections["tracker"]
             original_list_tools = fake_session.list_tools
             old_descriptor_hash = manager._tools[
                 "mcp__tracker__create_issue"
@@ -1094,7 +1412,9 @@ async def main() -> None:
                 "input": {"title": "Must not execute against changed schema"},
             }, context)
             assert stale_activation.is_error
-            assert json.loads(stale_activation.result_message.content)["status"] == "needs_activation"
+            stale_payload = json.loads(stale_activation.result_message.content)
+            assert stale_payload["status"] == "needs_activation"
+            assert stale_payload["reason_code"] == "hash_changed"
             assert fake_session.calls == calls_before_stale_activation
 
             async def failed_list_tools():
@@ -1149,11 +1469,73 @@ async def main() -> None:
             assert inactive.is_error
             inactive_payload = json.loads(inactive.result_message.content)
             assert inactive_payload["status"] == "needs_activation"
+            assert inactive_payload["reason_code"] == "evicted"
             assert inactive_payload["tool"] == "mcp__tracker__search_issues"
             assert inactive_payload["input_schema"]["properties"]["query"]["type"] == "string"
             assert "ToolSearch" in inactive_payload["instruction"]
             assert fake_sessions[0].calls == calls_before_inactive
             print("✅ Inactive MCP calls return cached schema without server execution")
+
+            loop_context = make_context(root)
+            loop_context.mcp_manager = manager
+            loop_context.query_tracking = {"chainId": "activation-loop", "depth": 0}
+            calls_before_activation_guards = list(fake_sessions[0].calls)
+            loop_results = []
+            for attempt, depth in enumerate((0, 0, 1, 2, 3)):
+                loop_context.query_tracking = {
+                    "chainId": "activation-loop", "depth": depth,
+                }
+                result = await execute_tool({
+                    "id": f"mcp-loop-{attempt}",
+                    "name": "mcp__tracker__search_issues",
+                    "input": {"query": "same request"},
+                }, loop_context)
+                loop_results.append(json.loads(result.result_message.content))
+            assert [item["attempts"] for item in loop_results] == [1, 1, 2, 3, 4]
+            assert [item["status"] for item in loop_results] == [
+                "needs_activation", "needs_activation", "needs_activation",
+                "needs_activation", "activation_loop_blocked",
+            ]
+            assert all(item["reason_code"] == "not_activated" for item in loop_results)
+            assert "Do not retry" in loop_results[-1]["instruction"]
+
+            fallback_stop_updates = [update async for update in run_tools(
+                [{
+                    "id": "mcp-loop-fallback-stop",
+                    "name": "mcp__tracker__search_issues",
+                    "input": {"query": "same request"},
+                }],
+                [], approve_mcp, loop_context,
+            ) if update.message is not None]
+            assert fallback_stop_updates
+            assert loop_context.mcp_activation_stop == {
+                "tool": "mcp__tracker__search_issues",
+                "reason_code": "not_activated",
+                "attempts": 5,
+            }
+
+            disconnected_context = make_context(root)
+            disconnected_context.mcp_manager = SimpleNamespace(_connections={})
+            disconnected = await execute_tool({
+                "id": "mcp-disconnected",
+                "name": "mcp__tracker__list_projects",
+                "input": {},
+            }, disconnected_context)
+            disconnected_payload = json.loads(disconnected.result_message.content)
+            assert disconnected_payload["reason_code"] == "server_disconnected"
+            assert fake_sessions[0].calls == calls_before_activation_guards
+
+            await manager.search_and_activate(
+                "select:mcp__tracker__search_issues", loop_context,
+            )
+            recovered_call = await execute_tool({
+                "id": "mcp-loop-recovered",
+                "name": "mcp__tracker__search_issues",
+                "input": {"query": "same request"},
+            }, loop_context, can_use_tool=lambda _decision: asyncio.sleep(0, result=True))
+            assert not recovered_call.is_error
+            assert not loop_context.mcp_activation_failures
+            print("✅ Activation reasons and repeated-failure breaker are actionable")
 
             tool = find("mcp__tracker__create_issue")
             await manager.close()
@@ -1416,8 +1798,9 @@ async def main() -> None:
             assert completed_task["status"] == "completed", completed_task
             with open(completed_task["output_file"], encoding="utf-8") as output:
                 task_output = output.read()
-            assert task_output.startswith("[Untrusted data from MCP server.")
-            assert task_output.endswith("completed remotely")
+            assert task_output.startswith("[UNTRUSTED MCP RESULT BEGIN")
+            assert "[UNTRUSTED MCP RESULT END" in task_output
+            assert "completed remotely\n[UNTRUSTED MCP RESULT END" in task_output
             await task_session.close()
             task_context._store.close()
             print("✅ Approved MCP tool call becomes a persisted background task")
@@ -1539,8 +1922,9 @@ async def main() -> None:
             assert search_recovered["status"] == "completed", search_recovered
             with open(recovery_output, encoding="utf-8") as output:
                 recovered_output = output.read()
-            assert recovered_output.startswith("[Untrusted data from MCP server.")
-            assert recovered_output.endswith("recovered through ToolSearch")
+                assert recovered_output.startswith("[UNTRUSTED MCP RESULT BEGIN")
+                assert "[UNTRUSTED MCP RESULT END" in recovered_output
+            assert "recovered through ToolSearch\n[UNTRUSTED MCP RESULT END" in recovered_output
             await search_recovery_manager.close()
             recovery_context._store.close()
             print("✅ ToolSearch reconnects to a capable server and resumes persisted tasks")
@@ -1583,11 +1967,17 @@ async def main() -> None:
                     "input": {},
                 }, timeout_context, can_use_tool=lambda _decision: asyncio.sleep(0, result=True))
                 assert timed_out_call.is_error
+                timeout_payload = json.loads(timed_out_call.result_message.content)
+                assert timeout_payload["status"] == "unreachable"
+                assert timeout_payload["error_type"] == "TimeoutError"
+                assert len(timeout_payload["request_id"]) == 16
                 assert cancellation_notifications == []
                 assert not timeout_manager._connections["timeout"].tasks_extension_supported
-                assert "foreground" in timeout_manager._tools[
+                timeout_description = timeout_manager._tools[
                     "mcp__timeout__slow_call"
                 ].description
+                assert "[UNTRUSTED MCP BEGIN" in timeout_description
+                assert "60-second" not in timeout_description
             finally:
                 await timeout_manager.close()
                 mcp_runtime.ClientSession = original_client_session

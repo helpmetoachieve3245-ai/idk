@@ -119,7 +119,6 @@ def main():
                 "type": "object",
                 "properties": {"state": {"type": "string"}},
             },
-            "task_support": "optional",
         }],
     }
     store.save_mcp_catalog_snapshot(tmp, "tracker", catalog_snapshot)

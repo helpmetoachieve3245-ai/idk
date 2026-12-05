@@ -534,6 +534,74 @@ async def main():
         assert remote_events[-1]["event_id"] == f"{remote_task['task_id']}:completion:1"
         print("✅ Remote MCP Tasks persist bounded results and stable completion events")
 
+        input_manager = BackgroundTaskManager(
+            store, "session-mcp-input-required", root,
+        )
+        input_polls = []
+        task_updates = []
+        task_input_request = type("ElicitRequest", (), {
+            "mode": "form",
+            "message": "Confirm this operation?",
+            "requested_schema": {
+                "type": "object",
+                "properties": {"confirmed": {"type": "boolean"}},
+                "required": ["confirmed"],
+            },
+        })()
+
+        async def poll_input_task(task_id):
+            input_polls.append(task_id)
+            if len(input_polls) == 1:
+                return type("RemoteTask", (), {
+                    "status": "input_required",
+                    "input_requests": {"confirm": task_input_request},
+                    "pollInterval": 1,
+                })()
+            return type("RemoteTask", (), {
+                "status": "completed",
+                "result": type("RemoteResult", (), {
+                    "content": [{"text": "input accepted"}],
+                    "isError": False,
+                })(),
+            })()
+
+        async def update_input_task(task_id, responses):
+            task_updates.append((task_id, responses))
+
+        async def answer_task_input(requests):
+            assert requests == {"confirm": task_input_request}
+            return {"confirm": {"action": "accept", "content": {"confirmed": True}}}
+
+        input_remote = await input_manager.start_remote_mcp_task(
+            server_name="fake-server",
+            remote_tool_name="confirm_operation",
+            description="remote task that asks for form input",
+            timeout_ms=2_000,
+            owner_agent_id=None,
+            idempotency_key="remote-task-input-required",
+            request_hash=__import__("hashlib").sha256(b"remote task input").hexdigest(),
+            start_task=lambda: asyncio.sleep(0, result=type("RemoteTask", (), {
+                "taskId": "remote-input", "status": "working", "ttl": 60_000,
+                "pollInterval": 1,
+            })()),
+            poll_task=poll_input_task,
+            fetch_result=lambda _task_id: asyncio.sleep(0, result=None),
+            cancel_task=lambda _task_id: asyncio.sleep(0, result=None),
+            update_task=update_input_task,
+            input_request_handler=answer_task_input,
+            result_to_text=lambda result: result.content[0]["text"],
+        )
+        completed_input_task = await input_manager.wait(input_remote["task_id"])
+        assert completed_input_task["status"] == "completed", completed_input_task
+        assert input_polls == ["remote-input", "remote-input"]
+        assert task_updates == [(
+            "remote-input",
+            {"confirm": {"action": "accept", "content": {"confirmed": True}}},
+        )]
+        with open(completed_input_task["output_file"], encoding="utf-8") as output:
+            assert output.read() == "input accepted"
+        print("✅ Remote MCP Task input is presented, updated, and completed without replay")
+
         cancel_remote_manager = BackgroundTaskManager(
             store, "session-mcp-cancel", root,
         )
