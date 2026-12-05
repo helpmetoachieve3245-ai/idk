@@ -132,6 +132,7 @@ def main() -> None:
     }
     large_directory = large_directory_manager.model_directory()
     assert "grouped:" in large_directory
+    assert "callable prefix: `mcp__github__*`" in large_directory
     assert "list_*" in large_directory
     assert "ToolSearch list mode" in large_directory
     top1_accuracy = top1 / len(labeled_queries)

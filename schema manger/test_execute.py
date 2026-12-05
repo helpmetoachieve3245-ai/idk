@@ -10,7 +10,7 @@ from streaming_executor import _override_abort_controller
 from state import AppState, ToolPermissionContext, FileStateCache
 from tool import ToolUseContext, ToolResult, build_tool, ValidationResult
 from permission_types import PermissionPassthroughDecision
-from registry import register, clear
+from registry import register, unregister, clear
 from task_scheduler import FileLeaseRegistry, TaskFileScope
 from store import Store
 from tools.read import ReadTool
@@ -117,6 +117,18 @@ async def main():
     r = await execute_tool({"id": "t2", "name": "Nope", "input": {}}, make_ctx())
     assert r.is_error is True and "Unknown tool" in r.result_message.content
     print("✅ Unknown tool OK")
+
+    register(make_tool("mcp__github__create_repository", call_double))
+    r = await execute_tool({
+        "id": "mcp-typo",
+        "name": "mcp__GITHUB__create_repository",
+        "input": {},
+    }, make_ctx())
+    assert r.is_error is True
+    assert "Did you mean `mcp__github__create_repository`" in r.result_message.content
+    assert "select:mcp__github__create_repository" in r.result_message.content
+    unregister("mcp__github__create_repository")
+    print("✅ Unknown MCP tool suggests the exact qualified name")
 
     # ── 3. Invalid input (schema) ──
     r = await execute_tool(

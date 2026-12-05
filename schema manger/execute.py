@@ -23,6 +23,7 @@ import hashlib
 import logging
 import os
 import tempfile
+from difflib import get_close_matches
 from dataclasses import dataclass
 from typing import Any
 
@@ -135,6 +136,22 @@ async def execute_tool(
     # ── 1. Find tool ──
     tool = find(tool_name)
     if tool is None:
+        if tool_name.startswith("mcp__"):
+            from registry import all_tools
+
+            mcp_names = [
+                candidate.name for candidate in all_tools()
+                if candidate.name.startswith("mcp__")
+            ]
+            suggestions = get_close_matches(tool_name, mcp_names, n=1, cutoff=0.72)
+            if suggestions:
+                return _error_result(
+                    tool_use_id,
+                    tool_name,
+                    f"Unknown MCP tool {tool_name!r}. Did you mean "
+                    f"`{suggestions[0]}`? Use ToolSearch with "
+                    f"`select:{suggestions[0]}` to activate its exact schema.",
+                )
         return _error_result(
             tool_use_id, tool_name,
             f"Unknown tool: {tool_name}. Available tools: {_list_tool_names()}",

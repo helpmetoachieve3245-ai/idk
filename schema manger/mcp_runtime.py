@@ -915,6 +915,14 @@ class MCPManager:
                 if len(full_names) <= 1_200:
                     tool_summary = f"{len(cached_names)} cached tool(s): {full_names}"
                 else:
+                    callable_prefixes = sorted({
+                        f"{name.rsplit('__', 1)[0]}__"
+                        for name in cached_names
+                        if name.startswith("mcp__") and name.count("__") >= 2
+                    })
+                    prefix_summary = ", ".join(
+                        f"`{prefix}*`" for prefix in callable_prefixes[:5]
+                    )
                     groups: dict[str, int] = {}
                     for name in cached_names:
                         remote_name = name.rsplit("__", 1)[-1]
@@ -925,7 +933,9 @@ class MCPManager:
                         for group, count in sorted(groups.items())
                     )
                     tool_summary = (
-                        f"{len(cached_names)} cached tool(s), grouped: {grouped}; "
+                        f"{len(cached_names)} cached tool(s), "
+                        f"callable prefix: {prefix_summary or 'use ToolSearch list mode'}; "
+                        f"grouped: {grouped}; "
                         "use ToolSearch list mode to page through names"
                     )
                 snapshot = self._cached_catalogs.get(server_name)
@@ -2389,11 +2399,15 @@ class MCPManager:
                         if operation == "list_tools":
                             result = await session.list_tools()
                         elif operation == "list_resources":
-                            result = await session.list_resources(cursor=arguments[0])
+                            result = await session.list_resources(
+                                params=mcp_types.PaginatedRequestParams(cursor=arguments[0]),
+                            )
                         elif operation == "read_resource":
                             result = await session.read_resource(arguments[0])
                         elif operation == "list_prompts":
-                            result = await session.list_prompts(cursor=arguments[0])
+                            result = await session.list_prompts(
+                                params=mcp_types.PaginatedRequestParams(cursor=arguments[0]),
+                            )
                         elif operation == "get_prompt":
                             result = await session.get_prompt(arguments[0], arguments[1])
                         elif operation == "call_tool":
@@ -2915,7 +2929,10 @@ class MCPManager:
             active_hashes[name] = metadata.get("descriptorHash")
         context.active_mcp_tool_order = active_order
 
-        lines = ["Matching MCP tool schemas are now available for the next model step:"]
+        lines = [
+            "Matching MCP tool schemas are now available for the next model step. "
+            "You can call these tools directly using the exact names shown:",
+        ]
         shown_instructions = getattr(context, "mcp_instruction_servers", set())
         for _score, name, tool in selected:
             metadata = getattr(tool, "mcp_info", None) or {}

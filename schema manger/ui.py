@@ -466,29 +466,29 @@ def fmt_elapsed(seconds: float) -> str:
 
 MCP_PRESETS: dict[str, dict[str, Any]] = {
     "github": dict(
-        name="github", transport="streamable_http",
+        label="GitHub (remote, OAuth)", name="github", transport="streamable_http",
         endpoint="https://api.githubcopilot.com/mcp/", oauth=True,
         description="GitHub MCP (requires a pre-registered OAuth client ID)",
     ),
     "notion": dict(
-        name="notion", transport="streamable_http",
+        label="Notion (remote, OAuth)", name="notion", transport="streamable_http",
         endpoint="https://mcp.notion.com/mcp", oauth=True, description="Notion workspace",
     ),
     "linear": dict(
-        name="linear", transport="streamable_http",
+        label="Linear (remote, OAuth)", name="linear", transport="streamable_http",
         endpoint="https://mcp.linear.app/mcp", oauth=True, description="Linear issues",
     ),
     "sentry": dict(
-        name="sentry", transport="streamable_http",
+        label="Sentry (remote, OAuth)", name="sentry", transport="streamable_http",
         endpoint="https://mcp.sentry.dev/mcp", oauth=True, description="Sentry errors",
     ),
     "filesystem": dict(
-        name="filesystem", transport="stdio", endpoint="npx",
+        label="Filesystem (local, stdio)", name="filesystem", transport="stdio", endpoint="npx",
         args="-y @modelcontextprotocol/server-filesystem {cwd}",
         description="Local filesystem access",
     ),
     "fetch": dict(
-        name="fetch", transport="stdio", endpoint="uvx", args="mcp-server-fetch",
+        label="Fetch (local, stdio)", name="fetch", transport="stdio", endpoint="uvx", args="mcp-server-fetch",
         description="Fetch web pages as markdown",
     ),
 }
@@ -1318,12 +1318,8 @@ class AgentApp(App):
                             with Vertical(id="mcp-form"):
                                 yield Select(
                                     [
-                                        ("GitHub (remote, bearer PAT)", "github"),
-                                        ("Notion (remote, OAuth)", "notion"),
-                                        ("Linear (remote, OAuth)", "linear"),
-                                        ("Sentry (remote, OAuth)", "sentry"),
-                                        ("Filesystem (local, npx)", "filesystem"),
-                                        ("Fetch (local, uvx)", "fetch"),
+                                        (preset["label"], name)
+                                        for name, preset in MCP_PRESETS.items()
                                     ],
                                     prompt="Quick preset (optional)",
                                     allow_blank=True,

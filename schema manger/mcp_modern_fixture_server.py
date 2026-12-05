@@ -1,4 +1,5 @@
 import asyncio
+import sys
 
 from fastmcp import FastMCP
 from fastmcp_tasks import TasksExtension
@@ -26,14 +27,20 @@ async def add_farewell_tool(name: str) -> str:
     return f"Added farewell tool for {name}."
 
 
-@server.resource("docs://guide/start", name="Guide start", mime_type="text/plain")
-def guide_start() -> str:
-    return "Modern resource content."
+if "--without-catalog" not in sys.argv:
+    @server.resource("docs://guide/start", name="Guide start", mime_type="text/plain")
+    def guide_start() -> str:
+        return "Modern resource content."
 
 
-@server.prompt(name="summarize_document", description="Summarize a document.")
-def summarize_document(document: str) -> str:
-    return f"Summarize: {document}"
+    @server.prompt(name="summarize_document", description="Summarize a document.")
+    def summarize_document(document: str) -> str:
+        return f"Summarize: {document}"
+else:
+    for method in (
+        "resources/list", "resources/read", "prompts/list", "prompts/get",
+    ):
+        server._mcp_server._request_handlers.pop(method, None)
 
 
 @server.tool(task=True)

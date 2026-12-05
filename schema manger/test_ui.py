@@ -26,6 +26,8 @@ from ui import (
 
 
 async def main():
+    assert ui.MCP_PRESETS["github"]["label"] == "GitHub (remote, OAuth)"
+    assert ui.MCP_PRESETS["github"]["oauth"] is True
     assert "/monitors" in ui.COMMANDS
     assert "/task-forget" in ui.COMMANDS
     assert validate_server_name("github") == "github"

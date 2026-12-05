@@ -855,7 +855,8 @@ async def main() -> None:
                 async def list_tools(self):
                     return SimpleNamespace(tools=[])
 
-                async def list_resources(self, cursor=None):
+                async def list_resources(self, *, params=None):
+                    cursor = getattr(params, "cursor", None)
                     resource = SimpleNamespace(
                         uri=("docs://guide/start" if cursor is None else "docs://guide/next"),
                         name=("Start guide" if cursor is None else "Next guide"),
@@ -874,7 +875,7 @@ async def main() -> None:
                         text="Untrusted resource body",
                     )])
 
-                async def list_prompts(self, cursor=None):
+                async def list_prompts(self, *, params=None):
                     return SimpleNamespace(prompts=[SimpleNamespace(
                         name="summarize_document",
                         description="Untrusted prompt description",
@@ -1306,6 +1307,7 @@ async def main() -> None:
                 "select:mcp__tracker__search_issues", context,
             )
             assert "mcp__tracker__search_issues" in exact_result
+            assert "call these tools directly using the exact names shown" in exact_result
             assert "mcp__tracker__create_issue" in context.active_mcp_tool_names
             parameter_result = await manager.search_and_activate("query", context)
             assert "mcp__tracker__search_issues" in parameter_result

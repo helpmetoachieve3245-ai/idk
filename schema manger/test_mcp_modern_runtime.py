@@ -57,6 +57,22 @@ async def _main() -> None:
                     "oauth": False,
                     "description": "Same fixture through legacy initialization.",
                 },
+                "modern-no-catalog": {
+                    "transport": "stdio",
+                    "protocol_generation": "modern",
+                    "command": sys.executable,
+                    "args": [fixture_path, "--without-catalog"],
+                    "oauth": False,
+                    "description": "Modern fixture without resource or prompt capabilities.",
+                },
+                "legacy-no-catalog": {
+                    "transport": "stdio",
+                    "protocol_generation": "legacy",
+                    "command": sys.executable,
+                    "args": [fixture_path, "--without-catalog"],
+                    "oauth": False,
+                    "description": "Legacy fixture without resource or prompt capabilities.",
+                },
             }}, target)
         manager = mcp_runtime.MCPManager(config_path)
         context = _context(root)
@@ -291,6 +307,10 @@ async def _main() -> None:
             legacy_connection = manager._connections["legacy-fixture"]
             assert legacy_connection.protocol_generation == "legacy-initialize-session-v1"
             assert not legacy_connection.tasks_extension_supported
+            legacy_resources = await manager.list_resources("legacy-fixture", limit=10)
+            assert any(item["uri"] == "docs://guide/start" for item in legacy_resources)
+            legacy_prompts = await manager.list_prompts("legacy-fixture", limit=10)
+            assert any(item["name"] == "summarize_document" for item in legacy_prompts)
             legacy_names = await manager.refresh_server_tools("legacy-fixture")
             legacy_task_name = next(name for name in legacy_names if name.endswith("__delayed_echo"))
             await manager.search_and_activate(f"select:{legacy_task_name}", context)
@@ -308,6 +328,25 @@ async def _main() -> None:
                 task["type"] == "remote_mcp" for task in task_manager.list_tasks()
             ) == remote_handle_count
             print("✅ Legacy connection executes task-decorated tools synchronously without a handle")
+            print("✅ Legacy resources and prompts use MCP 2 pagination params")
+
+            from mcp_tools import ListMcpResourcesTool
+            register(ListMcpResourcesTool)
+            try:
+                for server_name in ("modern-no-catalog", "legacy-no-catalog"):
+                    await manager.connect([server_name])
+                    assert not manager._connections[server_name].resources_available
+                    unsupported = await execute_tool({
+                        "id": f"{server_name}-unsupported-resources",
+                        "name": "ListMcpResources",
+                        "input": {"server": server_name},
+                    }, context, can_use_tool=lambda _decision: asyncio.sleep(0, result=True))
+                    unsupported_payload = json.loads(unsupported.result_message.content)
+                    assert unsupported_payload["status"] == "unsupported_capability", unsupported_payload
+                    assert "does not advertise resources" in unsupported_payload["message"]
+            finally:
+                unregister("ListMcpResources")
+            print("✅ Both protocol generations return unsupported_capability without resources")
 
             from mcp import ClientSession, StdioServerParameters
             from mcp.client.stdio import stdio_client
