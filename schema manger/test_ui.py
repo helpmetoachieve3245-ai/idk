@@ -171,6 +171,15 @@ async def main():
     async with app.run_test(size=(110, 32)) as pilot:
         assert app.query_one("#topbar")
         composer = app.query_one("#composer", Composer)
+        secret = "ghp_" + "A" * 32
+        blocked_prompt = "my token is " + secret
+        composer.set_value(blocked_prompt)
+        await pilot.press("enter")
+        await pilot.pause()
+        assert composer.text == blocked_prompt
+        assert app.ctx.get_app_state().messages == []
+        assert all(secret not in notice.message for notice in app.query(SystemNotice))
+        composer.set_value("")
         assert app.query_one(StatusBar)
         assert app.query_one(PlanPanel)
         assert app.query_one("#activity-view")
@@ -370,6 +379,7 @@ async def main():
         await app.action_new_session()
         assert app.ctx.session_id != restored_id
         assert app.ctx.get_app_state().messages == []
+        assert not app._always_allow
         assert app.ctx._store.count_messages(restored_id) == 4
         app._show_view("tools-view")
         assert app._active_view == "tools-view"
@@ -494,6 +504,7 @@ async def main():
             data={
                 "type": "task_lifecycle", "task_id": "inspect",
                 "status": "succeeded", "needs": [], "duration_ms": 12,
+                "model_id": "provider/test-model",
             },
         ))
         assert any("Task inspect: succeeded" in notice.message
@@ -501,6 +512,19 @@ async def main():
         assert any(
             "Task inspect: succeeded" in notice.message
             for notice in app.query_one("#activity-view").query(SystemNotice)
+        )
+        app._set_task_dag({"tasks": [{"id": "inspect", "instruction": "Inspect source"}]})
+        await app._dispatch_event(ProgressMessage(
+            tool_use_id="task-tool", parent_tool_use_id="",
+            data={
+                "type": "task_lifecycle", "task_id": "inspect",
+                "status": "succeeded", "needs": [], "duration_ms": 12,
+                "model_id": "provider/test-model",
+            },
+        ))
+        dag_node = app.query_one("#task-dag", ui.DagTreeView)._dag_nodes["inspect"]
+        assert (dag_node.status, dag_node.duration_ms, dag_node.model) == (
+            "succeeded", 12, "provider/test-model",
         )
         activity_session_id = app.ctx.session_id
         assert app._activity_entries[activity_session_id]
@@ -511,6 +535,23 @@ async def main():
         await app.action_new_session()
         assert not app.query_one("#activity-view").query(SystemNotice)
         assert app._activity_entries[activity_session_id]
+
+        app.action_show_diff()
+        await pilot.pause(0.2)
+        assert isinstance(app.screen, ui.DiffScreen)
+        await pilot.press("escape")
+        await pilot.pause()
+        app.ctx.get_app_state().messages.append(ui.create_user_message("Transcript search fixture"))
+        app.action_show_transcript()
+        await pilot.pause()
+        assert isinstance(app.screen, ui.TranscriptScreen)
+        assert any(
+            "Transcript search fixture" in str(widget.render())
+            for widget in app.screen.query_one("#tr-scroll").children
+        )
+        await pilot.press("escape")
+        palette_labels = {title for title, _, _ in app.palette_commands()}
+        assert {"/diff", "/transcript", "Chat", "Activity"} <= palette_labels
 
         app.ctx._store.save_plan(app.ctx.session_id, "UI test", [
             {"content": "verify rendering", "status": "in_progress"},
@@ -588,8 +629,32 @@ async def main():
         await pilot.pause()
         assert app.query_one(StatusBar).activity == "Ready"
 
+        scoped_input = {"file_path": "src.py"}
+        app._always_allow.add(ui._permission_scope_key("Read", scoped_input))
+        exact_permission = type("Decision", (), {
+            "message": "Repeat the approved call?",
+            "updated_input": scoped_input,
+            "metadata": {"tool_name": "Read"},
+        })()
+        assert await app._can_use_tool(exact_permission) is True
+        changed_permission = app.run_worker(
+            app._can_use_tool(type("Decision", (), {
+                "message": "Review a different path?",
+                "updated_input": {"file_path": "other.py"},
+                "metadata": {"tool_name": "Read"},
+            })()),
+            group="permission-test",
+            exclusive=False,
+        )
+        await pilot.pause()
+        assert isinstance(app.screen, PermissionScreen)
+        await pilot.press("n")
+        assert await changed_permission.wait() is False
+
         app._set_auto_approve(True)
-        app._always_allow.add("mcp__test__search")
+        app._always_allow.add(ui._permission_scope_key(
+            "mcp__test__search", {"query": "status"},
+        ))
         mcp_permission = app.run_worker(
             app._can_use_tool(type("Decision", (), {
                 "message": "Call the external MCP tool?",

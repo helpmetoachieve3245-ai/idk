@@ -15,6 +15,7 @@ Claude-Code-style layout:
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import inspect
 import json
 import logging
@@ -25,6 +26,7 @@ import time
 import uuid
 import webbrowser
 from datetime import datetime
+from dataclasses import dataclass
 from typing import Any
 from urllib.parse import urlparse, urlsplit
 
@@ -63,6 +65,8 @@ from query import QueryParams, query
 from query_transitions import Terminal
 from registry import all_tools
 from state import FileStateCache
+from ui_core import StatusSnapshot, format_status, read_git_status
+from ui_widgets import DagNode, DagTreeView, DiffScreen, PaletteProvider, TranscriptEntry, TranscriptScreen
 
 BRAND = "#d97757"
 logger = logging.getLogger(__name__)
@@ -90,6 +94,21 @@ _BEARER_ENV_RE = re.compile(r"^Bearer\s+\$\{(?:env:)?([A-Za-z_][A-Za-z0-9_]*)\}$
 _SECRET_PREFIXES = (
     "ghp_", "gho_", "ghs_", "github_pat_", "sk-", "xoxb-", "xoxp-", "AKIA", "AIza",
 )
+_PROMPT_SECRET_PATTERNS = (
+    ("github_pat", "high", re.compile(r"\bgithub_pat_[A-Za-z0-9_]{20,}")),
+    ("github_token", "high", re.compile(r"\bgh[pousr]_[A-Za-z0-9]{20,}")),
+    ("api_key", "high", re.compile(r"\bsk-[A-Za-z0-9_-]{20,}")),
+    ("nvidia_key", "high", re.compile(r"\bnvapi-[A-Za-z0-9_-]{20,}")),
+    ("slack_token", "high", re.compile(r"\bxox[abprs]-[A-Za-z0-9-]{10,}")),
+    ("aws_access_key_id", "high", re.compile(r"\bAKIA[0-9A-Z]{16}\b")),
+    ("google_api_key", "high", re.compile(r"\bAIza[0-9A-Za-z_-]{35}\b")),
+    ("private_key", "high", re.compile(r"-----BEGIN (?:RSA |EC |OPENSSH |DSA |PGP )?PRIVATE KEY-----")),
+    ("bearer_token", "high", re.compile(r"(?i)\bauthorization\s*[:=]\s*bearer\s+[A-Za-z0-9._-]{20,}")),
+    (
+        "secret_assignment", "low",
+        re.compile(r"(?i)\b(?:api[_-]?key|secret|token|passwd|password)\b\s*[:=]\s*['\"]?[A-Za-z0-9_./+=-]{16,}"),
+    ),
+)
 _SECRET_HEADERS = {
     "authorization", "proxy-authorization", "x-api-key", "api-key", "apikey",
     "cookie", "x-auth-token",
@@ -100,6 +119,75 @@ SSE_HINT = (
     "Streamable HTTP endpoint (usually ending in /mcp), or bridge an SSE-only "
     "server with: npx mcp-remote <url>"
 )
+
+
+@dataclass(frozen=True)
+class PromptSubmission:
+    text: str
+    removed_invisible: int
+    findings: tuple[tuple[str, str], ...]
+
+    @property
+    def blocked(self) -> bool:
+        return any(confidence == "high" for _, confidence in self.findings)
+
+    @property
+    def warnings(self) -> list[str]:
+        notes = []
+        if self.removed_invisible:
+            notes.append(f"Removed {self.removed_invisible} invisible character(s) from your prompt.")
+        for kind, confidence in self.findings:
+            if confidence == "high":
+                notes.append(
+                    f"Blocked: your message contains what looks like a {kind.replace('_', ' ')}. "
+                    "Nothing was sent. Use the credential field in the MCP tab instead of the chat."
+                )
+            else:
+                notes.append("Heads up: part of your message looks like a secret assignment.")
+        return notes
+
+
+def prepare_submission(text: str) -> PromptSubmission:
+    always_strip = {0x200B, 0x2060, 0xFEFF, 0x061C, 0x200E, 0x200F, 0x180E}
+    clean: list[str] = []
+    removed = 0
+    for index, character in enumerate(text):
+        codepoint = ord(character)
+        if (
+            codepoint in always_strip
+            or 0xE0000 <= codepoint <= 0xE007F
+            or 0x202A <= codepoint <= 0x202E
+            or 0x2066 <= codepoint <= 0x206F
+            or (codepoint < 32 and character not in "\n\t\r")
+            or codepoint == 0x7F
+        ):
+            removed += 1
+            continue
+        if codepoint in (0x200C, 0x200D):
+            previous = text[index - 1] if index else ""
+            following = text[index + 1] if index + 1 < len(text) else ""
+            if (not previous or ord(previous) < 128) and (not following or ord(following) < 128):
+                removed += 1
+                continue
+        clean.append(character)
+    cleaned = "".join(clean)
+    raw_findings = []
+    for kind, confidence, pattern in _PROMPT_SECRET_PATTERNS:
+        raw_findings.extend(
+            (match.start(), match.end(), kind, confidence)
+            for match in pattern.finditer(cleaned)
+        )
+    raw_findings.sort(key=lambda finding: (finding[0], -(finding[1] - finding[0])))
+    findings = []
+    last_end = -1
+    for start, end, kind, confidence in raw_findings:
+        if start >= last_end:
+            findings.append((kind, confidence))
+            last_end = end
+        elif confidence == "high" and findings and findings[-1][1] == "low":
+            findings[-1] = (kind, confidence)
+            last_end = end
+    return PromptSubmission(cleaned, removed, tuple(findings))
 
 
 def validate_server_name(name: str) -> str:
@@ -457,6 +545,30 @@ def pretty_tool_name(name: str) -> str:
     return name
 
 
+_EXPLICIT_APPROVAL_TOOLS = {
+    "Task", "TaskStop", "TaskForget", "TaskAdopt", "Monitor", "ToolSearch",
+    "ListMcpResources", "ReadMcpResource", "ListMcpPrompts", "GetMcpPrompt",
+}
+
+
+def _requires_explicit_approval(tool_name: str, reason: str) -> bool:
+    return (
+        reason in {
+            "external_mcp_tool", "mcp_server_connection", "background_task_stop",
+            "monitor_start",
+        }
+        or tool_name.startswith("mcp__")
+        or "Mcp" in tool_name
+        or tool_name in _EXPLICIT_APPROVAL_TOOLS
+    )
+
+
+def _permission_scope_key(tool_name: str, tool_input: dict[str, Any]) -> tuple[str, str]:
+    canonical = json.dumps(tool_input, sort_keys=True, ensure_ascii=True, default=str)
+    digest = hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+    return tool_name, digest
+
+
 def fmt_elapsed(seconds: float) -> str:
     seconds = int(seconds)
     if seconds < 60:
@@ -505,6 +617,8 @@ COMMANDS: dict[str, str] = {
     "/task-stop": "Stop a background task:  /task-stop <task-id>",
     "/task-forget": "Delete a completed task and output:  /task-forget <task-id>",
     "/activity": "Open the agent activity log",
+    "/diff": "Browse working-tree changes",
+    "/transcript": "Search the current conversation",
     "/settings": "Open runtime settings",
     "/sessions": "Show or hide the session sidebar",
     "/auto": "Toggle auto-approval of tool permission prompts",
@@ -752,7 +866,7 @@ class StatusBar(Horizontal):
         self._t0 = 0.0
         self._spin = 0
         self._tok = 0
-        self._status_meta = ""
+        self._status_meta: str | Text = ""
 
     def compose(self) -> ComposeResult:
         yield Static("", id="st-spinner")
@@ -786,7 +900,10 @@ class StatusBar(Horizontal):
         else:
             spinner.update(Text("✓", style="green"))
             activity.update(Text("Ready · / for commands · Ctrl+B sidebar", style="dim"))
-        meta.update(Text(self._status_meta, style="dim"))
+        meta.update(
+            self._status_meta if isinstance(self._status_meta, Text)
+            else Text(self._status_meta, style="dim")
+        )
 
     def set_running(self, activity: str) -> None:
         if not self._busy:
@@ -804,7 +921,7 @@ class StatusBar(Horizontal):
         self._tok = count
         self._draw_status()
 
-    def set_meta(self, text: str) -> None:
+    def set_meta(self, text: str | Text) -> None:
         self._status_meta = text
         self._draw_status()
 
@@ -986,13 +1103,15 @@ class PermissionScreen(ModalScreen[str]):
         self,
         message: str,
         tool_name: str | None = None,
+        tool_input: dict[str, Any] | None = None,
         allow_always: bool = True,
         title: str = "PERMISSION REQUIRED",
     ) -> None:
         super().__init__()
         self._perm_message = message
         self._perm_tool = tool_name
-        self._perm_always = allow_always and bool(tool_name)
+        self._perm_input = tool_input if isinstance(tool_input, dict) else {}
+        self._perm_always = allow_always and bool(tool_name) and bool(self._perm_input)
         self._perm_title = title
 
     def compose(self) -> ComposeResult:
@@ -1003,7 +1122,7 @@ class PermissionScreen(ModalScreen[str]):
             with Horizontal(id="permission-actions"):
                 yield Button("Allow (y)", id="allow", variant="success")
                 if self._perm_always:
-                    yield Button(f"Always allow {pretty_tool_name(self._perm_tool or '')} (a)", id="always", variant="primary")
+                    yield Button("Always allow this exact call (a)", id="always", variant="primary")
                 yield Button("Deny (n)", id="deny", variant="error")
 
     def on_mount(self) -> None:
@@ -1125,6 +1244,7 @@ class McpElicitationScreen(ModalScreen[dict[str, Any]]):
 # --------------------------------------------------------------------------
 class AgentApp(App):
     TITLE = "SCHEMA MANAGER"
+    COMMANDS = App.COMMANDS | {PaletteProvider}
 
     CSS = """
     Screen { layout: vertical; background: $background; }
@@ -1145,6 +1265,7 @@ class AgentApp(App):
     #views { height: 1fr; }
     #transcript { height: 1fr; padding: 0 2; }
     #activity-view, #tools-view, #monitors-view, #mcp-view, #runtime-view { height: 1fr; padding: 1 2; }
+    #task-dag { height: 10; }
 
     .view-title { height: 1; margin-bottom: 1; text-style: bold; color: #d97757; }
     .hint { height: auto; margin-bottom: 1; color: $text-muted; }
@@ -1220,6 +1341,8 @@ class AgentApp(App):
         Binding("f5", "show_view('monitors-view')", "Monitors"),
         Binding("f6", "show_view('mcp-view')", "MCP"),
         Binding("f7", "show_view('runtime-view')", "Settings"),
+        Binding("f8", "show_diff", "Diff"),
+        Binding("ctrl+o", "show_transcript", "Transcript"),
     ]
 
     def __init__(self) -> None:
@@ -1242,7 +1365,7 @@ class AgentApp(App):
         self._permission_lock = asyncio.Lock()
         self._elicitation_lock = asyncio.Lock()
         self._permission_waiters = 0
-        self._always_allow: set[str] = set()
+        self._always_allow: set[tuple[str, str]] = set()
         self._auto_approve = False
         self._mcp_busy = False
         self._mcp_refresh_lock = asyncio.Lock()
@@ -1257,6 +1380,8 @@ class AgentApp(App):
         self._pending_monitor_by_session: dict[str, list[dict[str, Any]]] = {}
         self._monitor_flush_timer = None
         self._monitor_refresh_worker = None
+        self._git_branch = ""
+        self._git_dirty = 0
         self._selected_session_id = self.ctx.session_id
         self._active_view = "transcript"
 
@@ -1291,6 +1416,8 @@ class AgentApp(App):
                     yield VerticalScroll(id="transcript")
                     with VerticalScroll(id="activity-view"):
                         yield Static(Text("Agent activity will appear here.", style="dim"), classes="activity-empty")
+                        with Collapsible(title="TASK DAG", collapsed=True, id="dag-panel"):
+                            yield DagTreeView("Task run", id="task-dag")
                     with VerticalScroll(id="tools-view"):
                         yield Label("TOOL CATALOG", classes="view-title")
                         yield Input(placeholder="Filter tools…", id="tool-filter")
@@ -1411,9 +1538,25 @@ class AgentApp(App):
         await self._refresh_mcp_connections()
         self._refresh_sidebar_status()
         self._refresh_plan()
+        self.set_interval(5.0, self._schedule_status_refresh)
+        self._schedule_status_refresh()
         get_background_task_manager(self.ctx)
         self._surface_pending_process_wakes(self.ctx.session_id)
         self.query_one(StatusBar).set_idle()
+
+    def _schedule_status_refresh(self) -> None:
+        self.run_worker(
+            self._refresh_status_snapshot(),
+            group="status-refresh",
+            exclusive=True,
+            exit_on_error=False,
+        )
+
+    async def _refresh_status_snapshot(self) -> None:
+        self._git_branch, self._git_dirty = await asyncio.to_thread(
+            read_git_status, self.ctx.project_root,
+        )
+        self._update_status_meta()
 
     def _surface_pending_process_wakes(self, session_id: str) -> None:
         store = getattr(self.ctx, "_store", None)
@@ -1522,10 +1665,17 @@ class AgentApp(App):
     @on(Composer.Submitted)
     def on_composer_submitted(self, event: Composer.Submitted) -> None:
         composer = self.query_one("#composer", Composer)
-        text = event.text.strip()
+        submission = prepare_submission(event.text)
+        for warning in submission.warnings:
+            self._append_widget(SystemNotice(
+                warning, "error" if submission.blocked else "warn",
+            ))
+        if submission.blocked:
+            return
+        text = submission.text.strip()
         if not text:
             return
-        composer.remember(event.text)
+        composer.remember(submission.text)
         composer.set_value("")
         self._submit_text(text)
 
@@ -1602,6 +1752,10 @@ class AgentApp(App):
                 )
         elif command == "/activity":
             self._show_view("activity-view")
+        elif command == "/diff":
+            self.action_show_diff()
+        elif command == "/transcript":
+            self.action_show_transcript()
         elif command == "/settings":
             self._show_view("runtime-view")
         elif command == "/sessions":
@@ -1626,11 +1780,104 @@ class AgentApp(App):
         body.append("\nKeys  ", style="bold")
         body.append(
             "Enter send · Ctrl+J newline · ↑/↓ history · Esc interrupt · Ctrl+C×2 exit\n"
-            "      Ctrl+N new session · Ctrl+B sidebar · Ctrl+Shift+B background Bash · F2–F7 tabs",
+            "      Ctrl+N new session · Ctrl+B sidebar · Ctrl+Shift+B background Bash · F2–F7 tabs · F8 diff · Ctrl+O transcript",
             style="dim",
         )
         self._show_view("transcript")
         self._append_widget(Static(Panel(body, title="Help", border_style=BRAND, padding=(0, 2))))
+
+    def action_show_diff(self) -> None:
+        self.push_screen(DiffScreen(self.ctx.project_root), self._on_diff_result)
+
+    def _on_diff_result(self, result: tuple[str, str] | None) -> None:
+        if not result or result[0] != "ask":
+            return
+        composer = self.query_one("#composer", Composer)
+        composer.set_value(f"Explain the changes in {result[1]}")
+        self._show_view("transcript")
+        composer.focus()
+
+    def action_show_transcript(self) -> None:
+        entries: list[TranscriptEntry] = []
+        for message in self.ctx.get_app_state().messages:
+            if isinstance(message, AgentUserMessage):
+                content = message.content
+                entries.append(TranscriptEntry(
+                    "user", content if isinstance(content, str) else str(content),
+                ))
+            elif isinstance(message, AssistantMessage):
+                content = message.content
+                if content:
+                    entries.append(TranscriptEntry(
+                        "assistant", content if isinstance(content, str) else str(content),
+                    ))
+                for call in message.tool_calls or []:
+                    summary = self._summarize_input(call.input)
+                    entries.append(TranscriptEntry(
+                        "tool", f"{pretty_tool_name(call.name)} {summary}".strip(),
+                    ))
+            elif isinstance(message, ToolResultMessage):
+                entries.append(TranscriptEntry("tool", str(message.content)))
+        self.push_screen(TranscriptScreen(entries))
+
+    def palette_commands(self) -> list[tuple[str, str, Any]]:
+        commands = [
+            (name, description, lambda command=name: self._handle_command(command))
+            for name, description in COMMANDS.items()
+        ]
+        commands.extend(
+            (label, "Open view", lambda target=view: self._show_view(target))
+            for label, view in (
+                ("Chat", "transcript"), ("Activity", "activity-view"),
+                ("Tools", "tools-view"), ("Monitors", "monitors-view"),
+                ("MCP", "mcp-view"), ("Settings", "runtime-view"),
+            )
+        )
+        store = getattr(self.ctx, "_store", None)
+        if store is not None:
+            for session in store.list_sessions(limit=30):
+                session_id = str(session["session_id"])
+                title = " ".join(str(session.get("title") or "New session").split())
+                commands.append((
+                    f"Session: {title[:60]}", "Switch session",
+                    lambda selected=session_id: self.run_worker(
+                        self._select_session(selected), group="session", exit_on_error=False,
+                    ),
+                ))
+        try:
+            for model in list_models() or []:
+                model_id = str(model)
+                commands.append((
+                    f"Model: {model_id}", "Switch active model",
+                    lambda selected=model_id: self._set_model_from_palette(selected),
+                ))
+        except Exception:
+            pass
+        manager = getattr(self.ctx, "mcp_manager", None)
+        if manager is not None:
+            try:
+                for name in sorted(manager.configured_servers()):
+                    action = "disconnect" if name in manager._connections else "connect"
+                    commands.append((
+                        f"MCP {action}: {name}", "Manage connector",
+                        lambda selected=name, operation=action: self._spawn_mcp_action(operation, selected),
+                    ))
+            except Exception:
+                pass
+        return commands
+
+    def _set_model_from_palette(self, model: str) -> None:
+        if self._turn_active:
+            self._append_widget(SystemNotice("Wait for the active turn before changing models.", "warn"))
+            return
+        try:
+            set_active_model(model)
+        except Exception as error:
+            self._append_widget(SystemNotice(str(error), "error"))
+            return
+        self._update_header()
+        self._refresh_runtime_view()
+        self._append_widget(SystemNotice(f"Model set to {model}"))
 
     def _show_background_tasks(self) -> None:
         try:
@@ -2252,6 +2499,8 @@ class AgentApp(App):
                 self._last_assistant_text = self._current_markdown.plain_text
             for call in getattr(event, "tool_calls", None) or []:
                 summary = self._summarize_input(call.input)
+                if call.name == "Task":
+                    self._set_task_dag(call.input)
                 card = ToolCard(call.id, call.name, summary)
                 self._tool_cards[call.id] = card
                 if self._current_markdown is not None:
@@ -2291,6 +2540,13 @@ class AgentApp(App):
                     detail += f" · {error_type}"
                 level = "error" if status == "failed" else "warn" if status == "blocked" else "info"
                 self._record_activity(f"Task {task_id}: {status}{detail}", level)
+                dag = self.query_one("#task-dag", DagTreeView)
+                dag.update_node(
+                    str(task_id),
+                    status=str(status),
+                    duration_ms=data.get("duration_ms"),
+                    model=str(data.get("model_id") or ""),
+                )
             elif data.get("type") in ("plan_activity", "memory_activity"):
                 self._show_runtime_activity(data)
             elif data.get("type") == "bash_progress":
@@ -2376,24 +2632,23 @@ class AgentApp(App):
         metadata = getattr(decision, "metadata", None) or {}
         tool_name = metadata.get("tool_name") if isinstance(metadata, dict) else None
         reason = getattr(getattr(decision, "decision_reason", None), "reason", "")
-        requires_explicit_approval = reason in {
-            "external_mcp_tool", "mcp_server_connection", "background_task_stop",
-            "monitor_start",
-        }
+        updated_input = getattr(decision, "updated_input", None)
+        tool_input = updated_input if isinstance(updated_input, dict) else {}
+        scope_key = _permission_scope_key(tool_name, tool_input) if tool_name and tool_input else None
+        requires_explicit_approval = _requires_explicit_approval(tool_name or "", reason)
         if not requires_explicit_approval and (
-            self._auto_approve or (tool_name and tool_name in self._always_allow)
+            self._auto_approve or (scope_key is not None and scope_key in self._always_allow)
         ):
             return True
         self._permission_waiters += 1
         try:
             async with self._permission_lock:
                 if not requires_explicit_approval and (
-                    self._auto_approve or (tool_name and tool_name in self._always_allow)
+                    self._auto_approve or (scope_key is not None and scope_key in self._always_allow)
                 ):
                     return True
                 self.query_one(StatusBar).set_running("Waiting for permission")
                 message = str(getattr(decision, "message", decision))
-                updated_input = getattr(decision, "updated_input", None)
                 if updated_input is not None:
                     try:
                         arguments = json.dumps(updated_input, ensure_ascii=False, indent=2)
@@ -2403,10 +2658,11 @@ class AgentApp(App):
                 choice = await self.push_screen_wait(PermissionScreen(
                     message,
                     tool_name=tool_name,
+                    tool_input=tool_input,
                     allow_always=not requires_explicit_approval,
                 ))
-                if choice == "always" and tool_name and not requires_explicit_approval:
-                    self._always_allow.add(tool_name)
+                if choice == "always" and scope_key is not None and not requires_explicit_approval:
+                    self._always_allow.add(scope_key)
                 return choice in ("allow", "always")
         finally:
             self._permission_waiters -= 1
@@ -2460,13 +2716,57 @@ class AgentApp(App):
     def _update_status_meta(self) -> None:
         manager = getattr(self.ctx, "mcp_manager", None)
         connected = len(getattr(manager, "_connections", {}) or {}) if manager else 0
-        parts = [get_active_model(), f"MCP {connected}"]
-        if self._auto_approve:
-            parts.append("AUTO-APPROVE")
         try:
-            self.query_one(StatusBar).set_meta("  │  ".join(parts))
+            configured = manager.configured_servers() if manager else {}
+            mcp_total = len(configured)
+        except Exception:
+            mcp_total = connected
+        try:
+            tasks = get_background_task_manager(self.ctx).list_tasks()
+            active_tasks = sum(task.get("status") in {"queued", "running"} for task in tasks)
+        except Exception:
+            active_tasks = 0
+        snapshot = StatusSnapshot(
+            model=get_active_model(),
+            git_branch=self._git_branch,
+            git_dirty=self._git_dirty,
+            mcp_connected=connected,
+            mcp_total=mcp_total,
+            bg_tasks=active_tasks,
+            sandbox="off",
+        )
+        meta = Text()
+        for index, (style, value) in enumerate(format_status(snapshot)):
+            if index:
+                meta.append("  │  ", style="dim")
+            meta.append(value, style=style)
+        if self._auto_approve:
+            meta.append("  │  AUTO-APPROVE", style="bold red")
+        try:
+            self.query_one(StatusBar).set_meta(meta)
         except Exception:
             pass
+
+    def _set_task_dag(self, task_input: Any) -> None:
+        if not isinstance(task_input, dict):
+            return
+        tasks = task_input.get("tasks")
+        if not isinstance(tasks, list):
+            return
+        nodes = []
+        for task in tasks:
+            if not isinstance(task, dict) or not task.get("id"):
+                continue
+            instruction = " ".join(str(task.get("instruction") or task["id"]).split())
+            label = instruction if len(instruction) <= 72 else instruction[:69] + "..."
+            needs = task.get("needs") if isinstance(task.get("needs"), list) else []
+            nodes.append(DagNode(
+                node_id=str(task["id"]),
+                label=label,
+                needs=tuple(str(item) for item in needs),
+                model=str(task.get("tier_hint") or ""),
+            ))
+        self.query_one("#task-dag", DagTreeView).set_nodes(nodes)
 
     def _refresh_sidebar_status(self) -> None:
         manager = getattr(self.ctx, "mcp_manager", None)
@@ -2604,6 +2904,7 @@ class AgentApp(App):
         self.ctx.messages = state.messages
         self.ctx.session_id = session_id
         self._selected_session_id = session_id
+        self._always_allow.clear()
         _reset_mcp_session_state(self.ctx)
         self.ctx._stored_message_ids = [row["id"] for row in rows]
         self.ctx._stored_message_uuids = {message.uuid for message in restored}
@@ -2669,6 +2970,7 @@ class AgentApp(App):
         self.ctx.read_file_state = state.read_file_cache
         self.ctx.session_id = f"ui-{uuid.uuid4().hex[:12]}"
         self._selected_session_id = self.ctx.session_id
+        self._always_allow.clear()
         _reset_mcp_session_state(self.ctx)
         self.ctx._stored_message_ids = []
         self.ctx._stored_message_uuids = set()
@@ -2749,7 +3051,7 @@ class AgentApp(App):
             "Worker routing (configured): " + "; ".join(tier_lines),
             f"Registered tools: {len(all_tools())}",
             f"MCP servers connected: {connected}",
-            f"Always-allowed tools this session: {', '.join(sorted(self._always_allow)) or 'none'}",
+            f"Exact-call approvals this session: {len(self._always_allow)}",
             "Task workers: scoped Read/Edit/Write; no Bash or MCP",
             "Wide Task execution is gated by the planner estimate and DAG contract.",
         ]
@@ -3207,7 +3509,9 @@ class AgentApp(App):
 
     async def _refresh_activity_view(self) -> None:
         activity_view = self.query_one("#activity-view", VerticalScroll)
-        await activity_view.remove_children()
+        for child in list(activity_view.children):
+            if child.id != "dag-panel":
+                await child.remove()
         entries = self._activity_entries.get(self._selected_session_id, [])
         if not entries:
             await activity_view.mount(

@@ -1,0 +1,10 @@
+{
+  "name": "myagent",
+  "private": true,
+  "type": "module",
+  "bin": { "myagent": "./myagent.ts" },
+  "devDependencies": {
+    "@types/node": "^22.0.0",
+    "tsx": "^4.19.0"
+  }
+}

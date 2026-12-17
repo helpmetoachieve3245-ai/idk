@@ -14,7 +14,7 @@ from rich.text import Text
 
 # --- Your Exact OpenCode Server Config ---
 BASE_URL = "http://127.0.0.1:4096"
-AUTH = ("opencode", "QTOmxRKhQcEZobP4Lf7Q9ISMgehEGsyLg8og2DxiJb0")
+AUTH = ("opencode", "demo-password-463b12ee996d2a5c")
 
 # ============================================================
 # --- 2.x API Client ---

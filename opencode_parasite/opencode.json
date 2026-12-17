@@ -1,0 +1,26 @@
+{
+  "$schema": "https://opencode.ai/config.json",
+  "agents": {
+    "parasite": {
+      "description": "Full-featured sub-agent. Asks before mutating actions.",
+      "model": "opencode/tinsel-alpha-free"
+    }
+  },
+  "permissions": [
+    { "action": "shell",    "resource": "*", "effect": "ask" },
+    { "action": "edit",     "resource": "*", "effect": "ask" },
+    { "action": "write",    "resource": "*", "effect": "ask" },
+    { "action": "webfetch", "resource": "*", "effect": "ask" },
+    { "action": "read",     "resource": "*", "effect": "allow" },
+    { "action": "grep",     "resource": "*", "effect": "allow" },
+    { "action": "glob",     "resource": "*", "effect": "allow" }
+  ],
+  "mcp": {
+    "servers": {
+      "context7": {
+        "type": "remote",
+        "url": "https://mcp.context7.com/mcp"
+      }
+    }
+  }
+}
